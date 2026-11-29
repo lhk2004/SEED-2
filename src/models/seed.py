@@ -1,192 +1,148 @@
-"""SEED: speculative decoding with a LoRA drafter on top of a frozen target LLM.
+"""SEED: a DFlash block drafter on top of a frozen target LLM.
 
 The target is the unmodified pretrained causal LM; it verifies drafted tokens.
-The drafter shares the target's token embeddings and reuses copies of its last
-``num_draft_layers`` decoder layers, final norm, and LM head, each wrapped with
-LoRA. Drafter layer ``i`` attends to the target's KV cache at layer ``i`` for
-already-verified tokens, plus to its own states for the tokens of the current
-draft.
+The drafter, its training, and decoding are those of DeepSpec's DFlash
+(https://github.com/deepseek-ai/DeepSpec, commit 005e03b: config/dflash/ and
+deepspec/modeling/dspark/, i.e. DSpark without its Markov and confidence heads):
 
-Training uses blocks of ``block_size`` tokens: a drafter position attends to the
-target's states of all earlier blocks and causally to drafter states within its
-own block. Only the LoRA parameters are trained.
+- A block holds the last verified token followed by ``block_size - 1`` [MASK]
+  tokens. Position k of the block predicts the token after it, so one drafter
+  pass drafts ``block_size`` tokens.
+- The drafter has ``num_draft_layers`` freshly initialized decoder layers. Block
+  positions attend, without a causal mask, to the whole block and to features
+  of all earlier tokens: the concatenated hidden states of the target layers
+  ``target_layer_ids``, projected by ``fc`` and normalized by ``hidden_norm``
+  (each layer reads them through its own key/value projections).
+- Token embeddings and the LM head are the target's, frozen (DeepSpec trains
+  frozen copies of them).
+
+Training: the frozen target runs once over the clean sequence. Anchors are
+response tokens whose next token is a response token too. Each anchor starts a
+block ``[anchor token, [MASK] x (block_size - 1)]`` at the anchor's positions,
+which sees the target features of the tokens before the anchor. Up to
+``num_anchors`` anchors are sampled at random per sequence (blocks may
+overlap), or every ``block_size``-th position is one (non-overlapping blocks).
+The loss is the cross-entropy of draft token k = 0 .. block_size - 1 weighted
+by exp(-k / loss_decay_gamma), over the targets of a block up to its first
+non-response one. Evaluation reports the loss over blocks at every position and
+the tokens per target forward pass of greedy decoding along the responses.
+
+Only the drafter is trained; checkpoints (`state_dict`) hold only the drafter.
 """
 
 import copy
-import math
-import time
-from dataclasses import dataclass
 
 import torch
+import torch.distributed as dist
 from torch import nn
-from tqdm.auto import tqdm
-from transformers import AutoModelForCausalLM, GenerationConfig, StoppingCriteriaList
+from transformers import AutoModelForCausalLM, GenerationConfig, Qwen3Config
 from transformers.cache_utils import DynamicCache
-from transformers.generation import EosTokenCriteria, MaxLengthCriteria
+from transformers.models.qwen3.modeling_qwen3 import (
+    Qwen3RMSNorm,
+    Qwen3RotaryEmbedding,
+)
 
-from src.models.common import LMOutput, loss_mask
-from src.models.lora import LoRALinear, add_lora_adapters, merge_lora_adapters
+from src.models.common import LMOutput
+from src.models.dspark_drafter import (
+    DSparkDecoderLayer,
+    backbone_forward,
+    build_target_layer_ids,
+)
+from src.models.speculative import (
+    SpeculativeOutput,
+    block_speculative_generate,
+    sample_tokens,
+)
 
-
-def additive_mask(mask: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """Convert a 0/1 attention mask to an additive one (0 or the dtype's min)."""
-    return torch.where((mask == 0.0).bool(), torch.finfo(dtype).min, 0.0).to(dtype)
-
-
-def cache_length(past_key_values: DynamicCache) -> int:
-    """Longest sequence stored by any layer of the cache."""
-    return max(
-        (key.shape[-2] for key in past_key_values.key_cache if key.shape[0] > 0),
-        default=0,
-    )
-
-
-def drafter_block_mask(seq_len: int, block_size: int) -> torch.BoolTensor:
-    """Training attention mask of shape (seq_len, 2 * seq_len).
-
-    Queries are drafter positions. Keys are the target's states (first
-    ``seq_len`` columns) followed by the drafter's own states (last ``seq_len``).
-    """
-    q_idx = torch.arange(seq_len)[:, None]
-    kv_idx = torch.arange(seq_len * 2)[None, :]
-    is_drafter_kv = kv_idx >= seq_len
-    block_q = q_idx // block_size
-    block_kv = torch.where(
-        is_drafter_kv, (kv_idx - seq_len) // block_size, kv_idx // block_size
-    )
-    earlier_target_blocks = (block_q > block_kv) & ~is_drafter_kv
-    causal_in_own_block = (
-        (block_q == block_kv) & is_drafter_kv & (q_idx >= (kv_idx - seq_len))
-    )
-    return earlier_target_blocks | causal_in_own_block
+ANCHOR_SAMPLING = ("random", "fixed")
 
 
 class Drafter(nn.Module):
-    """LoRA copies of the target's top decoder layers, final norm, and LM head.
+    """DeepSpec's DFlash backbone (without embeddings and LM head). Parameter
+    names match DeepSpec's checkpoints."""
 
-    The frozen base weights are shared with the target (never copied or
-    modified), even when its LM head is tied to the input embedding, until
-    `merge_lora` gives the drafter its own merged copy for inference.
-    """
-
-    def __init__(
-        self,
-        target: nn.Module,
-        num_layers: int,
-        lora_rank: int,
-        lora_alpha: float,
-        lora_dropout: float,
-    ):
+    def __init__(self, config: Qwen3Config, num_context_layers: int):
+        """
+        Args:
+            config: The target's config with ``num_hidden_layers`` drafter layers.
+            num_context_layers: Number of target layers whose states are read.
+        """
         super().__init__()
-        total_layers = len(target.model.layers)
-        if not 1 <= num_layers <= total_layers:
-            raise ValueError(f"num_draft_layers must be between 1 and {total_layers}.")
-        shared = {id(p): p for p in target.parameters()}  # deepcopy memo
         self.layers = nn.ModuleList(
-            [
-                copy.deepcopy(target.model.layers[i], shared)
-                for i in range(total_layers - num_layers, total_layers)
-            ]
+            DSparkDecoderLayer(config, i) for i in range(config.num_hidden_layers)
         )
-        self.norm = copy.deepcopy(target.model.norm, shared)
-        self.rotary_emb = copy.deepcopy(target.model.rotary_emb, shared)
-        for layer in self.layers:
-            add_lora_adapters(layer, lora_rank, lora_alpha, lora_dropout)
-        self.lm_head = LoRALinear(target.lm_head, lora_rank, lora_alpha, lora_dropout)
-
-    def merge_lora(self) -> None:
-        """Fold the adapters into separate drafter weights in the target's dtype,
-        so drafting runs plain linear layers. For inference only: the drafter
-        can no longer be trained or saved as LoRA weights."""
-        merge_lora_adapters(self)
+        self.norm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.rotary_emb = Qwen3RotaryEmbedding(config)
+        self.fc = nn.Linear(
+            num_context_layers * config.hidden_size, config.hidden_size, bias=False
+        )
+        self.hidden_norm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        # Qwen3PreTrainedModel's initialization, as in DeepSpec (norms start at 1).
+        for module in self.modules():
+            if isinstance(module, nn.Linear):
+                nn.init.normal_(module.weight, std=config.initializer_range)
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
 
     def forward(
         self,
         hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor,
+        context: torch.Tensor,
         position_ids: torch.LongTensor,
-        past_key_values: DynamicCache,
-        truncate_cache: bool = True,
+        past_key_values: DynamicCache | None = None,
+        attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Return logits for embedded tokens, attending to ``past_key_values``.
-
-        Each layer appends its keys/values to the cache of the target layer it
-        was copied from; ``truncate_cache`` removes them again afterwards.
-        """
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
-        for layer in self.layers:
-            layer_idx = layer.self_attn.layer_idx
-            prev_len = (
-                past_key_values[layer_idx][0].shape[-2]
-                if len(past_key_values) > layer_idx
-                else 0
-            )
-            hidden_states = layer(
-                hidden_states=hidden_states,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                past_key_value=past_key_values,
-                output_attentions=False,
-                use_cache=True,
-                cache_position=position_ids[0],
-                position_embeddings=position_embeddings,
-            )[0]
-            if truncate_cache:
-                past_key_values.key_cache[layer_idx] = past_key_values.key_cache[
-                    layer_idx
-                ][..., :prev_len, :]
-                past_key_values.value_cache[layer_idx] = past_key_values.value_cache[
-                    layer_idx
-                ][..., :prev_len, :]
-        return self.lm_head(self.norm(hidden_states))
+        """Normalized block states (`backbone_forward`)."""
+        return backbone_forward(
+            self, hidden_states, context, position_ids, past_key_values, attention_mask
+        )
 
 
-@dataclass
-class SpeculativeOutput:
-    """Result of `SEED.generate` (and of the EAGLE-3 / DFlash baselines)."""
-
-    sequences: torch.LongTensor  # prompt followed by the generated tokens
-    num_drafted: int  # draft tokens proposed
-    num_accepted: int  # draft tokens accepted (incl. reused tree tokens)
-    accepted_lengths: list[int]  # accepted tokens per verification round
-    draft_lengths: list[int]  # drafted tokens per verification round
-    position_attempts: list[int]  # per draft position: rounds that drafted it
-    position_accepts: list[int]  # per draft position: rounds that accepted it
-    drafting_time: float  # seconds spent drafting
-    total_time: float  # seconds for the whole call
+def _drop_target_weights(module, state_dict, prefix, local_metadata) -> None:
+    """State dict post-hook: keep only the drafter (the target is frozen)."""
+    for key in [key for key in state_dict if key.startswith(prefix + "target.")]:
+        del state_dict[key]
 
 
 class SEED(nn.Module):
     def __init__(
         self,
         pretrained_model_name_or_path: str,
-        max_seq_length: int,
-        block_size: int,
-        num_draft_layers: int = 2,
-        lora_rank: int = 32,
-        lora_alpha: float = 64.0,
-        lora_dropout: float = 0.0,
+        block_size: int = 7,
+        num_draft_layers: int = 5,
+        target_layer_ids: list[int] | None = None,
+        mask_token_id: int = 151669,
+        num_anchors: int = 512,
+        anchor_sampling: str = "random",
+        loss_decay_gamma: float | None = 4.0,
         torch_dtype: str | None = "bfloat16",
-        train_on_context: bool = False,
     ):
         """
         Args:
-            pretrained_model_name_or_path: Target (verifier) model id or path.
-            max_seq_length: Training sequence length (inputs are padded to it).
-            block_size: Training block size of the drafter attention mask.
-            num_draft_layers: Number of top target layers the drafter reuses.
-            lora_rank, lora_alpha, lora_dropout: LoRA hyperparameters.
+            pretrained_model_name_or_path: Target (verifier) model id or path
+                (a Qwen3 model).
+            block_size: Positions per block: the anchor (at inference, the last
+                verified token) and ``block_size - 1`` [MASK]s.
+            num_draft_layers: Number of drafter decoder layers.
+            target_layer_ids: Target layers whose output states the drafter
+                reads (-1: the embeddings); None: `build_target_layer_ids`.
+            mask_token_id: Token whose (frozen) target embedding is the [MASK]
+                input (151669: unused by Qwen3's tokenizer).
+            num_anchors: Blocks per training sequence with random anchors.
+            anchor_sampling: ``"random"``: up to ``num_anchors`` random anchors
+                per sequence; ``"fixed"``: every ``block_size``-th position
+                (``num_anchors`` is ignored).
+            loss_decay_gamma: Draft token k = 0 .. block_size - 1 of a block gets
+                loss weight exp(-k / loss_decay_gamma); None: uniform weights.
             torch_dtype: dtype to load the target weights in.
-            train_on_context: Also train on prompt tokens (`context_mask == 1`).
         """
         super().__init__()
-        if lora_rank < 1 or not math.isfinite(lora_alpha) or lora_alpha <= 0:
-            raise ValueError("LoRA rank and alpha must be positive.")
-        if not 0 <= lora_dropout < 1:
-            raise ValueError("LoRA dropout must be in [0, 1).")
-        self.max_seq_length = max_seq_length
-        self.block_size = block_size
-        self.train_on_context = train_on_context
+        if block_size < 1 or num_anchors < 1:
+            raise ValueError("block_size and num_anchors must be positive.")
+        if anchor_sampling not in ANCHOR_SAMPLING:
+            raise ValueError(f"anchor_sampling must be one of {ANCHOR_SAMPLING}.")
+        if loss_decay_gamma is not None and not loss_decay_gamma > 0:
+            raise ValueError("loss_decay_gamma must be positive (or None).")
         self.target = AutoModelForCausalLM.from_pretrained(
             pretrained_model_name_or_path,
             attn_implementation="sdpa",
@@ -194,19 +150,53 @@ class SEED(nn.Module):
         )
         self.target.requires_grad_(False)
         self.target.eval()
-        self.drafter = Drafter(
-            self.target, num_draft_layers, lora_rank, lora_alpha, lora_dropout
-        )
-        self.register_buffer(
-            "block_mask",
-            drafter_block_mask(max_seq_length, block_size),
-            persistent=False,
-        )
+        config = self.target.config
+        if config.model_type != "qwen3":
+            raise ValueError(f"SEED's drafter supports Qwen3 targets, not {config}.")
+        num_target_layers = config.num_hidden_layers
+        if target_layer_ids is None:
+            target_layer_ids = build_target_layer_ids(
+                num_target_layers, num_draft_layers
+            )
+        target_layer_ids = [int(i) for i in target_layer_ids]
+        if (
+            not target_layer_ids
+            or sorted(set(target_layer_ids)) != target_layer_ids
+            or target_layer_ids[0] < -1
+            or target_layer_ids[-1] >= num_target_layers - 1
+        ):
+            raise ValueError(
+                "target_layer_ids must increase strictly, within "
+                f"[-1, {num_target_layers - 2}]."
+            )
+        if not 0 <= mask_token_id < config.vocab_size:
+            raise ValueError(f"mask_token_id must be in [0, {config.vocab_size}).")
+        self.block_size = block_size
+        self.target_layer_ids = target_layer_ids
+        self.mask_token_id = mask_token_id
+        self.num_anchors = num_anchors
+        self.anchor_sampling = anchor_sampling
+        self.loss_decay_gamma = loss_decay_gamma
+
+        draft_config = copy.deepcopy(config)
+        draft_config.num_hidden_layers = num_draft_layers
+        self.drafter = Drafter(draft_config, len(target_layer_ids))
+        decay = torch.ones(block_size)
+        if loss_decay_gamma is not None:
+            decay = torch.exp(-torch.arange(block_size) / loss_decay_gamma)
+        self.register_buffer("loss_weights", decay, persistent=False)
+        self.register_state_dict_post_hook(_drop_target_weights)
 
     def train(self, mode: bool = True) -> "SEED":
         super().train(mode)
-        self.target.eval()  # target dropout must never affect the KV cache
+        self.target.eval()
         return self
+
+    def _context_features(
+        self, hidden_states: tuple[torch.Tensor, ...]
+    ) -> torch.Tensor:
+        """Target features the drafter reads (index 0 is the embeddings)."""
+        return torch.cat([hidden_states[i + 1] for i in self.target_layer_ids], dim=-1)
 
     def forward(
         self,
@@ -214,491 +204,262 @@ class SEED(nn.Module):
         attention_mask: torch.LongTensor | None = None,
         context_mask: torch.LongTensor | None = None,
     ) -> LMOutput:
-        """Next-token loss of the drafter, given the target's KV cache."""
+        """DeepSpec's DFlash loss on right-padded sequences.
+
+        ``context_mask`` marks prompt tokens; responses are the other non-padding
+        tokens. Training uses the sampled anchors (`_sample_anchors`).
+        Evaluation uses every anchor, ``num_anchors`` blocks at a time, so its
+        loss is deterministic, and also returns ``accepted_tokens``: the tokens
+        each round of greedy decoding gains along the responses
+        (`_greedy_rounds`).
+        """
         if attention_mask is None:
             attention_mask = torch.ones_like(input_ids)
         if context_mask is None:
-            context_mask = torch.zeros_like(attention_mask)
-        if torch.is_floating_point(attention_mask):
-            attention_mask = attention_mask.to(torch.int)
-            context_mask = context_mask.to(torch.int)
-        seq_len = input_ids.shape[1]
-        position_ids = torch.arange(seq_len).to(input_ids.device)[None, :]
+            context_mask = torch.zeros_like(input_ids)
+        response = attention_mask.bool() & ~context_mask.bool()
 
-        # The target sees the plain causal mask (as at inference time).
-        causal = torch.ones(
-            seq_len, seq_len, device=input_ids.device, dtype=torch.bool
-        ).tril()
-        target_mask = additive_mask(
-            causal[None, None] & attention_mask[:, None, None, :].bool(), torch.float
-        )
+        # The target runs causally without a padding mask: with right padding,
+        # padding is never visible to real tokens, and a block only sees the
+        # features of tokens before its anchor, a response token.
         with torch.no_grad():
-            past_key_values = self.target.model(
-                input_ids=input_ids,
-                attention_mask=target_mask,
-                position_ids=position_ids,
-                cache_position=position_ids[0],
-                past_key_values=None,
-                use_cache=True,
-            ).past_key_values
+            hidden_states = self.target.model(
+                input_ids=input_ids, use_cache=False, output_hidden_states=True
+            ).hidden_states
+            context = self._context_features(hidden_states)
+            del hidden_states
 
-        drafter_tokens = self._drafter_token_mask(attention_mask)
-        drafter_mask = (
-            self.block_mask[None, ...]
-            & torch.cat([attention_mask, drafter_tokens], dim=1)[:, None, :]
-            & drafter_tokens[..., None]
-        )[:, None, ...]
-        logits = self.drafter(
-            self.target.model.embed_tokens(self._drafter_input_ids(input_ids)),
-            attention_mask=additive_mask(drafter_mask, torch.float),
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-        )
-
-        targets = input_ids[:, 1:]
-        mask = loss_mask(
-            attention_mask,
-            context_mask,
-            include_context=self.training and self.train_on_context,
-        )[:, 1:]
-        shifted_logits = logits[:, :-1, :]
-        flat_mask = mask.contiguous().view(-1).bool()
-        flat_logits = shifted_logits.contiguous().view(-1, logits.size(-1))[flat_mask]
-        flat_targets = targets.contiguous().view(-1)[flat_mask]
-        weights = self._loss_weights(seq_len - 1, input_ids.device)
-        if weights is None:
-            loss = nn.functional.cross_entropy(flat_logits, flat_targets)
-        else:
-            flat_weights = weights.expand_as(mask).reshape(-1)[flat_mask]
-            token_losses = nn.functional.cross_entropy(
-                flat_logits, flat_targets, reduction="none"
+        if self.training:
+            anchors, keep = self._sample_anchors(response)
+            losses, weights, _ = self._block_losses(
+                input_ids, response, context, anchors, keep
             )
-            loss = (flat_weights * token_losses).sum() / flat_weights.sum()
-        with torch.no_grad():
-            log_probs = torch.log_softmax(shifted_logits, dim=-1)
-            nlls = -log_probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1) * mask
-        return LMOutput(loss=loss, logits=logits, nlls=nlls, loss_mask=mask)
+            return LMOutput(
+                loss=self._normalize((losses * weights).sum(), weights.sum())
+            )
 
-    def _drafter_input_ids(self, input_ids: torch.LongTensor) -> torch.LongTensor:
-        """Tokens the drafter embeds during training (the target and the loss
-        always see ``input_ids``). SEED's drafter sees every token."""
-        return input_ids
+        anchors, keep = self._sample_anchors(response, every_anchor=True)
+        total = weight = 0.0
+        # Greedy acceptance of the block at each position (dummy anchors write to
+        # the last position, which is never an anchor).
+        accepted = torch.zeros_like(input_ids)
+        for start in range(0, anchors.shape[1], self.num_anchors):
+            chunk_anchors = anchors[:, start : start + self.num_anchors]
+            chunk_keep = keep[:, start : start + self.num_anchors]
+            losses, weights, chunk_accepted = self._block_losses(
+                input_ids, response, context, chunk_anchors, chunk_keep, greedy=True
+            )
+            total = total + (losses * weights).sum()
+            weight = weight + weights.sum()
+            accepted.scatter_(
+                1,
+                chunk_anchors.masked_fill(~chunk_keep, input_ids.shape[1] - 1),
+                chunk_accepted,
+            )
+        return LMOutput(
+            loss=self._normalize(total, weight),
+            accepted_tokens=self._greedy_rounds(accepted, response),
+        )
 
-    def _drafter_token_mask(self, attention_mask: torch.LongTensor) -> torch.LongTensor:
-        """Drafter positions that attend and are attended to during training
-        (SEED: the non-padding ones)."""
-        return attention_mask
-
-    def _loss_weights(
-        self, num_targets: int, device: torch.device
-    ) -> torch.Tensor | None:
-        """Per-target loss weights of shape (num_targets,), or None for the plain
-        token mean. With weights, the loss is the weighted mean over loss tokens;
-        the `nlls` metric stays unweighted."""
-        return None
-
-    def _target_forward(
+    def _block_losses(
         self,
         input_ids: torch.LongTensor,
-        past_key_values: DynamicCache,
-        position_ids: torch.LongTensor | None = None,
-        attention_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Run the target on new tokens, extending the cache; returns hidden states.
-
-        By default the tokens follow the cache and attend causally.
-        """
-        if position_ids is None:
-            start = cache_length(past_key_values)
-            position_ids = torch.arange(
-                start, start + input_ids.shape[1], device=input_ids.device
-            )[None, :]
-        return self.target.model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            cache_position=position_ids[0],
-            past_key_values=past_key_values,
-            use_cache=True,
-        ).last_hidden_state
-
-    def _draft_logits(
-        self, input_ids: torch.LongTensor, past_key_values: DynamicCache
-    ) -> torch.Tensor:
-        """Drafter logits for tokens following the cache (which keeps their states)."""
-        start = cache_length(past_key_values)
-        end = start + input_ids.shape[-1]
-        position_ids = torch.arange(start, end, device=input_ids.device)[None, :]
-        # The tokens attend to the whole cache and to each other. A single token
-        # needs no mask (SDPA then picks its fastest kernel); without a mask,
-        # SDPA would treat several tokens as causal.
-        attention_mask = None
-        if input_ids.shape[1] > 1:
-            attention_mask = additive_mask(
-                torch.ones(
-                    (input_ids.shape[0], 1, input_ids.shape[1], end),
-                    device=input_ids.device,
-                ),
-                self.target.dtype,
-            )
-        return self.drafter(
-            self.target.model.embed_tokens(input_ids),
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-            truncate_cache=False,
+        response: torch.BoolTensor,
+        context: torch.Tensor,
+        anchors: torch.LongTensor,
+        keep: torch.BoolTensor,
+        greedy: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.LongTensor | None]:
+        """Per draft token of the blocks at ``anchors`` (batch, blocks): the
+        cross-entropy and the loss weight (0 where unsupervised), both of shape
+        (batch, blocks, block_size). With ``greedy``, also each block's greedy
+        acceptance: its leading argmax draft tokens that equal the response."""
+        batch, seq_len = input_ids.shape
+        device = input_ids.device
+        draft_positions = anchors[..., None] + torch.arange(
+            self.block_size, device=device
+        )  # (batch, blocks, block_size)
+        block_ids = torch.full_like(draft_positions, self.mask_token_id)
+        block_ids[..., 0] = torch.where(
+            keep, input_ids.gather(1, anchors), self.mask_token_id
         )
+        position_ids = torch.cat(
+            [
+                torch.arange(seq_len, device=device).expand(batch, -1),
+                draft_positions.flatten(1),
+            ],
+            dim=1,
+        )
+        hidden = self.drafter(
+            self.target.model.embed_tokens(block_ids.flatten(1)),
+            context,
+            position_ids,
+            attention_mask=self._block_attention_mask(anchors, keep, seq_len),
+        )
+        logits = self.target.lm_head(hidden)
+
+        # Draft token k of a block is the token after position anchor + k. A
+        # block is supervised up to its first label past the end or outside the
+        # response (DeepSpec's eval mask).
+        label_positions = draft_positions + 1
+        safe_positions = label_positions.clamp(max=seq_len - 1).flatten(1)
+        labels = input_ids.gather(1, safe_positions).view_as(label_positions)
+        supervised = (
+            (label_positions < seq_len)
+            & response.gather(1, safe_positions).view_as(label_positions)
+            & keep[..., None]
+        )
+        supervised = supervised.long().cumprod(dim=-1).bool()
+        token_losses = nn.functional.cross_entropy(
+            logits.flatten(0, 1).float(), labels.flatten(), reduction="none"
+        ).view_as(label_positions)
+        accepted = None
+        if greedy:
+            with torch.no_grad():
+                matches = logits.argmax(dim=-1).view_as(labels) == labels
+                accepted = (matches & supervised).long().cumprod(dim=-1).sum(dim=-1)
+        return token_losses, supervised * self.loss_weights, accepted
 
     @staticmethod
-    def _speculative_sample(draft_tokens, draft_probs, target_probs):
-        """Sample an accepted prefix and one residual/bonus token.
+    def _greedy_rounds(
+        accepted: torch.LongTensor, response: torch.BoolTensor
+    ) -> torch.LongTensor:
+        """Tokens gained by each round of greedy decoding along every response,
+        given the greedy acceptance ``accepted`` of the block at each position.
 
-        q has shape (batch, draft_length, vocab); p includes one extra position.
-        Implements Algorithm 1 of Leviathan et al. (2023), using fp32 probabilities.
+        For responses that are the target's own greedy output (as the greedy
+        self-distilled data), these are the rounds of real greedy decoding: the
+        first block starts at the first response token (the target's prefill
+        token); a round gains its accepted draft tokens plus one target token,
+        which starts the next block; decoding ends at the last response token.
         """
-        q = draft_probs.float()
-        p = target_probs.float()
-        q_token = q.gather(-1, draft_tokens.unsqueeze(-1)).squeeze(-1)
-        p_token = p[:, :-1].gather(-1, draft_tokens.unsqueeze(-1)).squeeze(-1)
-        # Equivalent to U < min(1, p(x)/q(x)), without division by tiny q(x).
-        accepted = torch.rand_like(q_token) * q_token < p_token
-        lengths = accepted.long().cumprod(dim=1).sum(dim=1)
-        rows = torch.arange(q.shape[0], device=q.device)
-        correction_probs = p[rows, lengths].clone()
-        rejected = lengths < draft_tokens.shape[1]
-        correction_probs[rejected] = (
-            correction_probs[rejected] - q[rows[rejected], lengths[rejected]]
-        ).clamp_min(0)
-        # multinomial normalizes the positive residual; when every proposal is
-        # accepted, this is already the target distribution for the bonus token.
-        correction = torch.multinomial(correction_probs, 1).squeeze(-1)
-        return lengths, correction
+        has_response = response.any(dim=1).tolist()
+        firsts = response.int().argmax(dim=1).tolist()
+        lasts = (response.shape[1] - 1 - response.flip(1).int().argmax(dim=1)).tolist()
+        rounds = []
+        for row, ok, position, last in zip(
+            accepted.tolist(), has_response, firsts, lasts
+        ):
+            while ok and position < last:
+                rounds.append(row[position] + 1)
+                position += rounds[-1]
+        return torch.tensor(rounds, dtype=torch.long, device=accepted.device)
+
+    def _normalize(self, total: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        """The weighted mean ``total / weight``. In distributed training, the
+        weight is summed over ranks and the mean scaled by the world size, which
+        DDP's gradient averaging cancels (DeepSpec's `compute_dspark_loss`)."""
+        if self.training and dist.is_available() and dist.is_initialized():
+            world_size = dist.get_world_size()
+            if world_size > 1:
+                weight = weight.detach().clone()
+                dist.all_reduce(weight)
+                return total / (weight + 1e-6) * world_size
+        return total / (weight + 1e-6)
+
+    def _sample_anchors(
+        self, response: torch.BoolTensor, every_anchor: bool = False
+    ) -> tuple[torch.LongTensor, torch.BoolTensor]:
+        """Anchor positions of shape (batch, blocks), ascending, and which of
+        them are real; dummy anchors (position 0) pad rows with fewer anchors.
+
+        Candidates are response tokens followed by a response token. Training
+        takes them as ``anchor_sampling`` says; random sampling is DeepSpec's
+        `sample_anchor_positions`, keeping only as many blocks as the batch
+        needs. ``every_anchor`` takes every candidate.
+        """
+        batch, seq_len = response.shape
+        device = response.device
+        if seq_len < 2:
+            no_anchor = torch.zeros((batch, 1), dtype=torch.long, device=device)
+            return no_anchor, no_anchor.bool()
+        candidate = response[:, :-1] & response[:, 1:]
+        positions = torch.arange(seq_len - 1, device=device)
+        if not every_anchor and self.anchor_sampling == "fixed":
+            candidate = candidate & (positions % self.block_size == 0)
+        counts = candidate.sum(dim=1)
+        num_blocks = int(counts.max())
+        if not every_anchor and self.anchor_sampling == "random":
+            num_blocks = min(num_blocks, self.num_anchors)
+            scores = torch.rand(candidate.shape, device=device)
+        else:
+            scores = torch.zeros(candidate.shape, device=device)
+        num_blocks = max(num_blocks, 1)
+        order = scores.masked_fill(~candidate, 2.0).argsort(dim=1)[:, :num_blocks]
+        anchors = (
+            torch.where(candidate, positions, seq_len + 1)
+            .gather(1, order)
+            .sort(dim=1)
+            .values
+        )
+        keep = torch.arange(num_blocks, device=device) < counts[:, None]
+        return anchors.masked_fill(~keep, 0), keep
+
+    def _block_attention_mask(
+        self, anchors: torch.LongTensor, keep: torch.BoolTensor, seq_len: int
+    ) -> torch.BoolTensor:
+        """Training mask of shape (batch, 1, blocks * block_size, seq_len +
+        blocks * block_size); keys are the target features, then the blocks.
+
+        As DeepSpec's `create_dspark_attention_mask`, a block sees the features
+        of the tokens before its anchor and all of itself; a dummy block sees
+        only itself (an all-masked row would make SDPA return NaN).
+        """
+        batch, num_blocks = anchors.shape
+        query_anchors = anchors.repeat_interleave(self.block_size, dim=1)
+        query_keep = keep.repeat_interleave(self.block_size, dim=1)
+        context = (
+            torch.arange(seq_len, device=anchors.device) < query_anchors[..., None]
+        )
+        context = context & query_keep[..., None]
+        block = (
+            torch.arange(num_blocks * self.block_size, device=anchors.device)
+            // self.block_size
+        )
+        own_block = (block[:, None] == block[None, :]).expand(batch, -1, -1)
+        return torch.cat([context, own_block], dim=-1)[:, None]
+
+    def _draft(self, block, context, position_ids, draft_cache, start, temperature):
+        """Draft tokens after `block[:, 0]`, and their logits (DeepSpec's DFlash
+        proposal: every block position samples independently)."""
+        hidden = self.drafter(
+            self.target.model.embed_tokens(block),
+            context,
+            position_ids[:, draft_cache.get_seq_length() : start + block.shape[1]],
+            past_key_values=draft_cache,
+        )
+        draft_cache.crop(start)
+        logits = self.target.lm_head(hidden)
+        return sample_tokens(logits, temperature), logits
 
     @torch.inference_mode()
     def generate(
         self,
         inputs: torch.LongTensor,
         generation_config: GenerationConfig | None = None,
-        stopping_criteria: StoppingCriteriaList | None = None,
         max_new_tokens: int | None = None,
-        max_length: int | None = None,
         block_size: int | None = None,
-        conf_seg: bool = True,
-        tree_attn: bool = True,
-        disable_pbar: bool = False,
     ) -> SpeculativeOutput:
-        """Speculative decoding: the drafter proposes, the target verifies.
+        """Block speculative decoding of one prompt of shape (1, length), as the
+        DSpark/DFlash baselines (`block_speculative_generate`).
 
-        With ``generation_config.do_sample``, this is exact speculative sampling
-        from the target distribution at ``generation_config.temperature``;
-        otherwise it matches greedy decoding with the target.
+        With ``generation_config.do_sample`` this samples exactly from the
+        target at ``generation_config.temperature``; otherwise it matches
+        greedy decoding with the target. Stops at the first EOS of
+        ``generation_config`` (or of the target) or after ``max_new_tokens``.
 
         Args:
-            inputs: Prompt token ids of shape (1, prompt_length).
-            stopping_criteria: Evaluated on the generated tokens only.
-            block_size: Draft length per round when ``conf_seg`` is off
-                (default: ``max_new_tokens``).
-            conf_seg: End a draft early once drafter confidence drops below 0.7
-                (drafts up to 100 tokens).
-            tree_attn: Also verify the drafter's top-k alternatives at each
-                position (k grows as confidence drops). A verified alternative
-                is reused, together with the target's continuation of it.
+            block_size: Positions per drafted block, which drafts that many
+                tokens (default: the training block size).
         """
-        generation_config = generation_config or GenerationConfig()
-        do_sample = bool(generation_config.do_sample)
-        temperature = (
-            float(getattr(generation_config, "temperature", 1.0)) if do_sample else 1.0
-        )
-        if not math.isfinite(temperature) or temperature <= 0:
-            raise ValueError(
-                "Stochastic SEED decoding requires a finite temperature > 0."
-            )
-        if inputs.shape[0] != 1:
-            raise ValueError("Batched SEED speculative decoding is not supported.")
-        if inputs.shape[1] == 0:
-            raise ValueError("SEED speculative decoding requires a nonempty prompt.")
-        device = inputs.device
-        if max_new_tokens is None:
-            max_new_tokens = generation_config.max_new_tokens
-        if max_new_tokens is None:
-            max_new_tokens = (
-                max_length or generation_config.max_length
-            ) - inputs.shape[1]
-        if block_size is None:
-            block_size = max_new_tokens
-        if block_size < 1 or max_new_tokens < 0:
-            raise ValueError(
-                "block_size must be positive and max_new_tokens nonnegative."
-            )
-
-        prompt_len = inputs.shape[1]
-        limit = prompt_len + max_new_tokens
-        # Positions past `current_idx` are only placeholders; they are never read.
-        samples = torch.cat([inputs, inputs.new_zeros((1, max_new_tokens))], dim=-1)
-        current_idx = prompt_len
-        draft_lengths, accepted_lengths = [], []
-        attempts, accepts = [0] * block_size, [0] * block_size
-        total_drafted = total_accepted = 0
-        draft_events = []
-        drafting_time = 0.0
-        use_cuda_events = device.type == "cuda"
-        if use_cuda_events:
-            overall_start = torch.cuda.Event(enable_timing=True)
-            overall_end = torch.cuda.Event(enable_timing=True)
-            overall_start.record()
-        else:
-            overall_start = time.perf_counter()
-
-        # The cache always holds target states for the tokens before `current_idx - 1`.
-        past_key_values = DynamicCache()
-        if prompt_len > 1 and max_new_tokens > 0:
-            self._target_forward(inputs[:, :-1], past_key_values)
-
-        def probabilities(logits):
-            return (logits.float() / temperature).softmax(dim=-1)
-
-        # EOS and max-length criteria are checked on the host from token ids the
-        # loop already fetched; any other criterion runs on the generated tokens.
-        stop_len, stop_ids = limit, set()
-        other_criteria = StoppingCriteriaList()
-        for criterion in stopping_criteria or []:
-            if isinstance(criterion, EosTokenCriteria):
-                stop_ids.update(criterion.eos_token_id.view(-1).tolist())
-            elif isinstance(criterion, MaxLengthCriteria):
-                stop_len = min(stop_len, prompt_len + criterion.max_length)
-            else:
-                other_criteria.append(criterion)
-
-        def should_stop(end, last_token):
-            """Whether to stop after `samples[:, end - 1]`, which is `last_token`."""
-            if end >= stop_len or last_token in stop_ids:
-                return True
-            return bool(other_criteria) and bool(
-                torch.any(
-                    other_criteria(input_ids=samples[:, prompt_len:end], scores=None)
-                )
-            )
-
-        pbar = tqdm(
-            total=max_new_tokens, desc="Tokens", leave=True, disable=disable_pbar
-        )
-        while current_idx < limit:
-            start_idx = current_idx
-            max_draft_len = min(100 if conf_seg else block_size, limit - start_idx)
-            if use_cuda_events:
-                draft_start = torch.cuda.Event(enable_timing=True)
-                draft_end = torch.cuda.Event(enable_timing=True)
-                draft_start.record()
-            else:
-                draft_start = time.perf_counter()
-
-            # --- Draft: one token at a time, starting from the last verified one.
-            draft_probs, draft_tokens, candidates = [], [], []
-            for step in range(max_draft_len):
-                cur_pos = start_idx + step
-                logits = self._draft_logits(
-                    samples[:, cur_pos - 1 : cur_pos], past_key_values
-                )[:, -1]
-                q = probabilities(logits)
-                token = (
-                    torch.multinomial(q, 1)
-                    if do_sample
-                    else logits.argmax(dim=-1, keepdim=True)
-                )
-                samples[:, cur_pos : cur_pos + 1] = token
-                draft_probs.append(q)
-                # One device-to-host sync per step: the token, then the top-10
-                # probabilities (the first is the confidence) and their ids.
-                top_probs, top_ids = q.topk(min(10, q.shape[-1]), dim=-1)
-                fetched = torch.cat(
-                    [token[0].double(), top_probs[0].double(), top_ids[0].double()]
-                ).tolist()
-                num_top = top_probs.shape[-1]
-                token_id, confidence = int(fetched[0]), fetched[1]
-                draft_tokens.append(token_id)
-                if tree_attn:
-                    k = (
-                        1
-                        if confidence > 0.95
-                        else (
-                            3 if confidence > 0.8 else (5 if confidence > 0.5 else 10)
-                        )
-                    )
-                    candidates.extend(
-                        (step, int(top_id))
-                        for top_id in fetched[1 + num_top : 1 + num_top + k]
-                        if int(top_id) != token_id
-                    )
-                if should_stop(cur_pos + 1, token_id) or (
-                    conf_seg and confidence < 0.7
-                ):
-                    break
-
-            draft_len = len(draft_probs)
-            total_drafted += draft_len
-            # Remove the drafter's speculative entries before verification.
-            for layer in range(len(past_key_values)):
-                if past_key_values.key_cache[layer].numel() == 0:
-                    continue
-                past_key_values.key_cache[layer] = past_key_values.key_cache[layer][
-                    ..., : start_idx - 1, :
-                ]
-                past_key_values.value_cache[layer] = past_key_values.value_cache[layer][
-                    ..., : start_idx - 1, :
-                ]
-            if use_cuda_events:
-                draft_end.record()
-                draft_events.append((draft_start, draft_end))
-            else:
-                drafting_time += time.perf_counter() - draft_start
-
-            # --- Verify: score the last verified token + draft (+ tree
-            # alternatives, each attending to the draft prefix before it).
-            main_inputs = samples[:, start_idx - 1 : start_idx + draft_len]
-            main_len = main_inputs.shape[1]
-            target_inputs, position_ids, attention_mask = main_inputs, None, None
-            if candidates:
-                cand_tokens, cand_steps = torch.tensor(
-                    [
-                        [token for _, token in candidates],
-                        [step for step, _ in candidates],
-                    ],
-                    device=device,
-                )
-                target_inputs = torch.cat([main_inputs, cand_tokens[None]], dim=1)
-                past_len = start_idx - 1
-                position_ids = torch.cat(
-                    [
-                        torch.arange(past_len, past_len + main_len, device=device),
-                        start_idx + cand_steps,
-                    ]
-                )[None]
-                total_len = target_inputs.shape[1]
-                # Over the new tokens: the draft rows are causal; a candidate for
-                # step s sees the inputs of steps 0..s (draft columns 0..s) and
-                # itself. Everything attends to the whole cache.
-                cols = torch.arange(total_len, device=device)
-                visible = torch.cat(
-                    [
-                        cols[:main_len, None] >= cols,
-                        (cols <= cand_steps[:, None]) | (cols == cols[main_len:, None]),
-                    ]
-                )
-                attention_mask = torch.zeros(
-                    (1, 1, total_len, past_len + total_len),
-                    dtype=self.target.dtype,
-                    device=device,
-                )
-                attention_mask[0, 0, :, past_len:].masked_fill_(~visible, float("-inf"))
-            hidden_states = self._target_forward(
-                target_inputs, past_key_values, position_ids, attention_mask
-            )
-            target_logits = self.target.lm_head(hidden_states)
-            target_scores = target_logits[:, :main_len]
-            if do_sample:
-                lengths, correction = self._speculative_sample(
-                    main_inputs[:, 1:],
-                    torch.stack(draft_probs, dim=1),
-                    probabilities(target_scores),
-                )
-            else:
-                target_tokens = target_scores.argmax(dim=-1)
-                lengths = (
-                    (main_inputs[:, 1:] == target_tokens[:, :-1])
-                    .long()
-                    .cumprod(dim=-1)
-                    .sum(dim=-1)
-                )
-                correction = target_tokens.gather(1, lengths[:, None]).squeeze(1)
-            accepted, correction_id = torch.cat([lengths, correction]).tolist()
-            final_accepted = accepted
-            current_idx = start_idx + accepted
-            finished = accepted > 0 and should_stop(
-                current_idx, draft_tokens[accepted - 1]
-            )
-            branch_index = None
-            if not finished:
-                samples[:, current_idx] = correction
-                current_idx += 1
-                if accepted < draft_len:
-                    branch_index = next(
-                        (
-                            i
-                            for i, (step, token) in enumerate(candidates)
-                            if step == accepted and token == correction_id
-                        ),
-                        None,
-                    )
-                if branch_index is not None:
-                    # The reused branch token counts as accepted; its target
-                    # continuation is a bonus token.
-                    final_accepted += 1
-                finished = should_stop(current_idx, correction_id)
-                if branch_index is not None and not finished:
-                    branch_scores = target_logits[:, main_len + branch_index]
-                    bonus = (
-                        torch.multinomial(probabilities(branch_scores), 1)
-                        if do_sample
-                        else branch_scores.argmax(dim=-1, keepdim=True)
-                    )
-                    samples[:, current_idx : current_idx + 1] = bonus
-                    current_idx += 1
-                    finished = should_stop(current_idx, bonus.item())
-
-            # Correction/bonus tokens do not count as accepted (except a reused
-            # tree token, above); terminal rounds are included.
-            total_accepted += final_accepted
-            accepted_lengths.append(final_accepted)
-            draft_lengths.append(draft_len)
-            while len(attempts) < draft_len:
-                attempts.append(0)
-                accepts.append(0)
-            for pos in range(draft_len):
-                attempts[pos] += 1
-                accepts[pos] += int(pos < final_accepted)
-
-            # Keep target states for the accepted prefix and any reused tree
-            # branch, excluding the final target continuation and all siblings.
-            indices = torch.arange(start_idx + accepted, device=device)
-            if branch_index is not None:
-                indices = torch.cat(
-                    [
-                        indices,
-                        torch.full(
-                            (1,), start_idx - 1 + main_len + branch_index, device=device
-                        ),
-                    ]
-                )
-            for layer in range(len(past_key_values)):
-                past_key_values.key_cache[layer] = past_key_values.key_cache[
-                    layer
-                ].index_select(-2, indices)
-                past_key_values.value_cache[layer] = past_key_values.value_cache[
-                    layer
-                ].index_select(-2, indices)
-
-            pbar.update(current_idx - start_idx)
-            if finished:
-                break
-        pbar.close()
-
-        if use_cuda_events:
-            overall_end.record()
-            torch.cuda.synchronize()
-            total_time = overall_start.elapsed_time(overall_end) / 1000.0
-            drafting_time = (
-                sum(start.elapsed_time(end) for start, end in draft_events) / 1000.0
-            )
-        else:
-            total_time = time.perf_counter() - overall_start
-        return SpeculativeOutput(
-            sequences=samples[:, :current_idx],
-            num_drafted=total_drafted,
-            num_accepted=total_accepted,
-            accepted_lengths=accepted_lengths,
-            draft_lengths=draft_lengths,
-            position_attempts=attempts,
-            position_accepts=accepts,
-            drafting_time=drafting_time,
-            total_time=total_time,
+        return block_speculative_generate(
+            self.target,
+            inputs,
+            generation_config,
+            max_new_tokens,
+            block_size=self.block_size if block_size is None else block_size,
+            mask_token_id=self.mask_token_id,
+            context_features=self._context_features,
+            draft=self._draft,
+            name="SEED",
         )

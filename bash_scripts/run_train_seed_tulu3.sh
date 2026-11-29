@@ -6,32 +6,35 @@ cd "${SCRIPT_DIR}/.."
 source setup_env.sh
 set -u
 
+# Trains SEED's DFlash drafter (src/models/seed.py) on the frozen target, with the
+# recipe of DeepSpec's DFlash (config/dflash/dflash_qwen3_{4b,8b}.py).
 PYTHON=${PYTHON:-python}
-MODEL_NAME_OR_PATH=${MODEL_NAME_OR_PATH:-Qwen/Qwen3-8B}
+MODEL_NAME_OR_PATH=${MODEL_NAME_OR_PATH:-Qwen/Qwen3-4B}
 MAX_SEQ_LEN=${MAX_SEQ_LEN:-4096}
-DISTILL_DATA_ROOT=${DISTILL_DATA_ROOT:-/data/shared_data/hankun/datasets/tulu3_qwen3_8b_selfdistill_maxlen${MAX_SEQ_LEN}}
-DISTILL_FILE_STEM=${DISTILL_FILE_STEM:-tulu3_qwen3_8b}
+DISTILL_DATA_ROOT=${DISTILL_DATA_ROOT:-/data/shared_data/hankun/datasets/tulu3_qwen3_4b_selfdistill_maxlen${MAX_SEQ_LEN}}
+DISTILL_FILE_STEM=${DISTILL_FILE_STEM:-tulu3_qwen3_4b}
 DISTILL_RAW_FILE=${DISTILL_RAW_FILE:-${DISTILL_DATA_ROOT}/${DISTILL_FILE_STEM}.jsonl}
-DISTILL_TOKENIZER_NAME_OR_PATH=${DISTILL_TOKENIZER_NAME_OR_PATH:-Qwen/Qwen3-8B}
-OUTPUT_ROOT=${OUTPUT_ROOT:-data/shared_data/hankun/outputs}
-BLOCK_SIZE=${BLOCK_SIZE:-7}  # tokens per block: the last verified token + BLOCK_SIZE - 1 [MASK]s
-MASK_TOKEN_ID=${MASK_TOKEN_ID:-151669}  # [MASK] embedding row (DFlash's; unused by Qwen3's tokenizer)
-N_DECODER_LAYERS=${N_DECODER_LAYERS:-5}
-LORA_RANK=${LORA_RANK:-256}
-LORA_ALPHA=${LORA_ALPHA:-512}
-LORA_DROPOUT=${LORA_DROPOUT:-0.0}
-LR=${LR:-1e-4}
-WARMUP_DURATION=${WARMUP_DURATION:-0.01dur}
-ALPHA_F=${ALPHA_F:-0.5}
-MAX_DURATION=${MAX_DURATION:-3ep}
-BATCH_SIZE=${BATCH_SIZE:-32}
+DISTILL_TOKENIZER_NAME_OR_PATH=${DISTILL_TOKENIZER_NAME_OR_PATH:-${MODEL_NAME_OR_PATH}}
+OUTPUT_ROOT=${OUTPUT_ROOT:-/data/shared_data/hankun/outputs}
+BLOCK_SIZE=${BLOCK_SIZE:-7}  # positions per block: the anchor + BLOCK_SIZE - 1 [MASK]s
+NUM_DRAFT_LAYERS=${NUM_DRAFT_LAYERS:-5}
+TARGET_LAYER_IDS=${TARGET_LAYER_IDS:-null}  # e.g. "[1,9,17,25,33]"; null: DFlash's spacing
+MASK_TOKEN_ID=${MASK_TOKEN_ID:-151669}  # [MASK] embedding row (unused by Qwen3's tokenizer)
+ANCHOR_SAMPLING=${ANCHOR_SAMPLING:-random}  # random: NUM_ANCHORS random blocks; fixed: every BLOCK_SIZE-th position
+NUM_ANCHORS=${NUM_ANCHORS:-512}  # blocks per sequence (random sampling only)
+LR=${LR:-6e-4}
+WARMUP_DURATION=${WARMUP_DURATION:-0.04dur}
+ALPHA_F=${ALPHA_F:-0.0}  # final LR / LR of the cosine schedule
+WEIGHT_DECAY=${WEIGHT_DECAY:-0.0}
+ADAM_BETAS=${ADAM_BETAS:-[0.9,0.999]}
+MAX_DURATION=${MAX_DURATION:-6ep}
+BATCH_SIZE=${BATCH_SIZE:-512}
 MICRO_BATCH_SIZE=${MICRO_BATCH_SIZE:-1}
 NUM_WORKERS=${NUM_WORKERS:-0}
 SAVE_INTERVAL=${SAVE_INTERVAL:-1000ba}
 EVAL_INTERVAL=${EVAL_INTERVAL:-1000ba}
-# DFlash loss decay: draft token k of a block gets weight exp(-(k-1)/gamma) (null = uniform).
-# DFlash (App. A.1) uses gamma 7/5/4 for its blocks of 16/10/8, which draft 15/9/7 tokens;
-# a block here drafts BLOCK_SIZE tokens, so either reading of "block size" gives the same gamma.
+# DFlash loss decay: draft token k = 0..BLOCK_SIZE-1 of a block gets weight exp(-k/gamma)
+# (null = uniform). DeepSpec uses 4 for its blocks of 7; DFlash (App. A.1) 7/5/4 for 16/10/8.
 if [[ -z "${LOSS_DECAY_GAMMA:-}" ]]; then
   case "${BLOCK_SIZE}" in
     7|8) LOSS_DECAY_GAMMA=4 ;;
@@ -85,7 +88,6 @@ if metadata["max_length"] != int(sys.argv[2]):
 PY_CHECK
 fi
 
-# set model tag if "1.7B" or "4B" is in the model name
 if [[ "${MODEL_NAME_OR_PATH}" == *"1.7B"* ]]; then
   MODEL_TAG="1.7b"
 elif [[ "${MODEL_NAME_OR_PATH}" == *"4B"* ]]; then
@@ -95,34 +97,39 @@ elif [[ "${MODEL_NAME_OR_PATH}" == *"8B"* ]]; then
 else
   MODEL_TAG="unknown"
 fi
+if [[ "${ANCHOR_SAMPLING}" == "random" ]]; then
+  ANCHOR_TAG="anchors${NUM_ANCHORS}"
+else
+  ANCHOR_TAG="${ANCHOR_SAMPLING}blocks"
+fi
 
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
-RUN_NAME=${RUN_NAME:-tulu3_${MAX_SEQ_LEN}_seed_lora_diffusion_block${BLOCK_SIZE}_${MODEL_TAG}_dec${N_DECODER_LAYERS}_rank${LORA_RANK}_gamma${LOSS_DECAY_GAMMA}_lr${LR}_bsz${BATCH_SIZE}_${TIMESTAMP}}
+RUN_NAME=${RUN_NAME:-tulu3_${MAX_SEQ_LEN}_seed_block${BLOCK_SIZE}_${MODEL_TAG}_dec${NUM_DRAFT_LAYERS}_${ANCHOR_TAG}_gamma${LOSS_DECAY_GAMMA}_lr${LR}_bsz${BATCH_SIZE}_${TIMESTAMP}}
 RUN_DIR="${OUTPUT_ROOT}/${RUN_NAME}"
 mkdir -p "${RUN_DIR}"
 
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
-# Only the drafter's LoRA parameters are trainable; the target model is frozen.
-# The drafter fills each block of [MASK]s in one pass (src/models/seed_diffusion.py).
+# The target model is frozen; only the drafter is trained (and checkpointed).
 composer -n "${NUM_VISIBLE_DEVICES}" scripts/train.py \
   run_name="${RUN_NAME}" \
   pretrained_model_name_or_path="${MODEL_NAME_OR_PATH}" \
   train_dataset.dataset_path="${DISTILL_DATA_ROOT}/train_preprocessed" \
   eval_dataset.dataset_path="${DISTILL_DATA_ROOT}/eval_preprocessed" \
   max_seq_length="${MAX_SEQ_LEN}" \
-  model=seed_diffusion \
+  model=seed \
   model.block_size="${BLOCK_SIZE}" \
+  model.num_draft_layers="${NUM_DRAFT_LAYERS}" \
+  model.target_layer_ids="${TARGET_LAYER_IDS}" \
   model.mask_token_id="${MASK_TOKEN_ID}" \
-  model.num_draft_layers="${N_DECODER_LAYERS}" \
-  model.lora_rank="${LORA_RANK}" \
-  model.lora_alpha="${LORA_ALPHA}" \
-  model.lora_dropout="${LORA_DROPOUT}" \
-  model.train_on_context=false \
+  model.anchor_sampling="${ANCHOR_SAMPLING}" \
+  model.num_anchors="${NUM_ANCHORS}" \
   model.loss_decay_gamma="${LOSS_DECAY_GAMMA}" \
   training.global_batch_size="${BATCH_SIZE}" \
   training.grad_accum="$(( BATCH_SIZE / NUM_VISIBLE_DEVICES / MICRO_BATCH_SIZE ))" \
   composer.optimizer.lr="${LR}" \
+  composer.optimizer.betas="${ADAM_BETAS}" \
+  composer.optimizer.weight_decay="${WEIGHT_DECAY}" \
   composer.trainer.precision=amp_bf16 \
   composer.trainer.max_duration="${MAX_DURATION}" \
   composer.trainer.eval_interval="${EVAL_INTERVAL}" \

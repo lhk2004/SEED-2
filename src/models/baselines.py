@@ -14,15 +14,13 @@ Each wraps the authors' released drafters and decoding steps:
 
 The verifier is the unmodified target model, so greedy decoding reproduces the
 target's greedy output (up to floating-point differences in batched
-verification). Per-round statistics follow `SEED.generate`: accepted lengths
-exclude the target's bonus token; a draft length is the longest verified
+verification). Per-round statistics (`src.models.speculative`): accepted
+lengths exclude the target's bonus token; a draft length is the longest verified
 candidate (the tree depth for EAGLE-3, `block_size - 1` for DFlash, the
 verified block for DSpark).
 """
 
 import os
-import time
-from contextlib import contextmanager
 
 import torch
 from huggingface_hub import hf_hub_download, snapshot_download
@@ -36,7 +34,15 @@ from src.models.dspark_drafter import (
     is_deepspec_drafter,
     load_drafter_config,
 )
-from src.models.seed import SpeculativeOutput
+from src.models.speculative import (
+    Rounds,
+    SpeculativeOutput,
+    accepted_until_stop,
+    block_speculative_generate,
+    sample_tokens,
+    stop_token_ids,
+    truncate_generation,
+)
 
 # Commits of the public drafters these baselines were checked with (DFlash runs
 # its drafter's remote code); any other drafter loads its latest revision.
@@ -52,14 +58,6 @@ DRAFT_REVISIONS = {
 }
 
 
-def _sample(logits: torch.Tensor, temperature: float) -> torch.LongTensor:
-    """Greedy for temperature 0, otherwise a sample at that temperature."""
-    if temperature == 0:
-        return logits.argmax(dim=-1)
-    probs = (logits.float() / temperature).softmax(dim=-1)
-    return torch.multinomial(probs.view(-1, probs.shape[-1]), 1).view(probs.shape[:-1])
-
-
 def _draft_snapshot(draft_model_path: str, filename: str | None = None) -> str:
     """Local directory of a drafter (with only `filename` if given)."""
     if os.path.isdir(draft_model_path):
@@ -70,92 +68,6 @@ def _draft_snapshot(draft_model_path: str, filename: str | None = None) -> str:
             hf_hub_download(draft_model_path, filename, revision=revision)
         )
     return snapshot_download(draft_model_path, revision=revision)
-
-
-def _stop_token_ids(
-    generation_config: GenerationConfig, target: nn.Module, device: torch.device
-) -> torch.LongTensor:
-    eos = generation_config.eos_token_id
-    if eos is None:
-        eos = target.generation_config.eos_token_id
-    return torch.tensor(
-        [eos] if isinstance(eos, int) else list(eos), dtype=torch.long, device=device
-    )
-
-
-def _accepted_until_stop(tokens: torch.LongTensor, stop_token_ids) -> int:
-    """Accepted draft tokens up to and including the first EOS (later ones are
-    discarded, so they do not count)."""
-    stops = torch.isin(tokens, stop_token_ids).nonzero()
-    return int(stops[0, 0]) + 1 if len(stops) else len(tokens)
-
-
-def _truncate(
-    sequences: torch.LongTensor,
-    prompt_len: int,
-    max_new_tokens: int,
-    stop_token_ids: torch.LongTensor,
-) -> torch.LongTensor:
-    """Keep at most `max_new_tokens` generated tokens, up to the first EOS."""
-    generated = sequences[0, prompt_len : prompt_len + max_new_tokens]
-    stops = torch.isin(generated, stop_token_ids).nonzero()
-    if len(stops):
-        generated = generated[: stops[0, 0] + 1]
-    return torch.cat([sequences[0, :prompt_len], generated])[None]
-
-
-class _Rounds:
-    """Per-round draft statistics and timing of one `generate` call."""
-
-    def __init__(self, device: torch.device):
-        self.use_cuda_events = device.type == "cuda"
-        self.draft_lengths: list[int] = []
-        self.accepted_lengths: list[int] = []
-        self.draft_spans = []
-        self.start = self._mark()
-
-    def _mark(self):
-        if not self.use_cuda_events:
-            return time.perf_counter()
-        event = torch.cuda.Event(enable_timing=True)
-        event.record()
-        return event
-
-    def _elapsed(self, start, end) -> float:
-        if self.use_cuda_events:
-            return start.elapsed_time(end) / 1000.0
-        return end - start
-
-    @contextmanager
-    def drafting(self):
-        start = self._mark()
-        yield
-        self.draft_spans.append((start, self._mark()))
-
-    def add(self, draft_length: int, accepted: int) -> None:
-        self.draft_lengths.append(draft_length)
-        self.accepted_lengths.append(accepted)
-
-    def output(self, sequences: torch.LongTensor) -> SpeculativeOutput:
-        end = self._mark()
-        if self.use_cuda_events:
-            torch.cuda.synchronize()
-        positions = range(max(self.draft_lengths, default=0))
-        return SpeculativeOutput(
-            sequences=sequences,
-            num_drafted=sum(self.draft_lengths),
-            num_accepted=sum(self.accepted_lengths),
-            accepted_lengths=self.accepted_lengths,
-            draft_lengths=self.draft_lengths,
-            position_attempts=[
-                sum(n > pos for n in self.draft_lengths) for pos in positions
-            ],
-            position_accepts=[
-                sum(n > pos for n in self.accepted_lengths) for pos in positions
-            ],
-            drafting_time=sum(self._elapsed(s, e) for s, e in self.draft_spans),
-            total_time=self._elapsed(self.start, end),
-        )
 
 
 def _eagle_sdpa_attention_forward(module, query, key, value, attention_mask, **kwargs):
@@ -291,7 +203,7 @@ class EAGLE3(nn.Module):
             )
         model, device = self.model, inputs.device
         prompt_len = inputs.shape[1]
-        stop_token_ids = _stop_token_ids(generation_config, model.base_model, device)
+        stop_ids = stop_token_ids(generation_config, model.base_model, device)
         ea_layer = model.ea_layer
         past_key_values, past_key_values_data, current_length_data = (
             self._reset_kv_cache(
@@ -301,7 +213,7 @@ class EAGLE3(nn.Module):
         ea_layer.reset_kv()
         reset_tree_mode(model)
 
-        rounds = self._rounds = _Rounds(device)
+        rounds = self._rounds = Rounds(device)
         input_ids = inputs.clone()
         padding = torch.full((1, 1), -1, dtype=torch.long, device=device)
         draft_tokens, retrieve_indices, tree_mask, tree_position_ids, _, _, token = (
@@ -325,8 +237,8 @@ class EAGLE3(nn.Module):
             accept_length = int(accept_length)
             rounds.add(
                 retrieve_indices.shape[1] - 1,
-                _accepted_until_stop(
-                    candidates[best_candidate, 1 : accept_length + 1], stop_token_ids
+                accepted_until_stop(
+                    candidates[best_candidate, 1 : accept_length + 1], stop_ids
                 ),
             )
             # Appends the accepted path; `token` (the target's next token) is the
@@ -358,12 +270,12 @@ class EAGLE3(nn.Module):
             generated = sequences[0, prompt_len:]
             if (
                 len(generated) >= max_new_tokens
-                or torch.isin(generated, stop_token_ids).any()
+                or torch.isin(generated, stop_ids).any()
             ):
                 break
         reset_tree_mode(model)
         return rounds.output(
-            _truncate(sequences, prompt_len, max_new_tokens, stop_token_ids)
+            truncate_generation(sequences, prompt_len, max_new_tokens, stop_ids)
         )
 
 
@@ -428,7 +340,7 @@ class DFlash(nn.Module):
                 raise ValueError("DFlash sampling supports no top-k/top-p.")
         target, device = self.target, inputs.device
         block_size, prompt_len = self.block_size, inputs.shape[1]
-        stop_token_ids = _stop_token_ids(generation_config, target, device)
+        stop_ids = stop_token_ids(generation_config, target, device)
         max_length = prompt_len + max_new_tokens
         output_ids = torch.full(
             (1, max_length + block_size),
@@ -439,7 +351,7 @@ class DFlash(nn.Module):
         position_ids = torch.arange(output_ids.shape[1], device=device)[None]
         target_cache, draft_cache = DynamicCache(), DynamicCache()
 
-        rounds = _Rounds(device)
+        rounds = Rounds(device)
         output = target(
             inputs,
             position_ids=position_ids[:, :prompt_len],
@@ -449,7 +361,7 @@ class DFlash(nn.Module):
             output_hidden_states=True,
         )
         output_ids[:, :prompt_len] = inputs
-        output_ids[:, prompt_len] = _sample(output.logits[:, -1], temperature)
+        output_ids[:, prompt_len] = sample_tokens(output.logits[:, -1], temperature)
         context = self._context(output.hidden_states)
         # Position `start` holds the last verified token, which heads each block.
         start = prompt_len
@@ -476,22 +388,22 @@ class DFlash(nn.Module):
                 use_cache=True,
                 output_hidden_states=True,
             )
-            posterior = _sample(output.logits, temperature)
+            posterior = sample_tokens(output.logits, temperature)
             accepted = int((block[:, 1:] == posterior[:, :-1]).cumprod(dim=1).sum())
             output_ids[:, start + 1 : start + accepted + 1] = block[:, 1 : accepted + 1]
             output_ids[:, start + accepted + 1] = posterior[:, accepted]
             rounds.add(
                 block_size - 1,
-                _accepted_until_stop(block[0, 1 : accepted + 1], stop_token_ids),
+                accepted_until_stop(block[0, 1 : accepted + 1], stop_ids),
             )
             start += accepted + 1
             target_cache.crop(start)
             context = self._context(output.hidden_states)[:, : accepted + 1]
-            if torch.isin(output_ids[0, prompt_len : start + 1], stop_token_ids).any():
+            if torch.isin(output_ids[0, prompt_len : start + 1], stop_ids).any():
                 break
         return rounds.output(
-            _truncate(
-                output_ids[:, : start + 1], prompt_len, max_new_tokens, stop_token_ids
+            truncate_generation(
+                output_ids[:, : start + 1], prompt_len, max_new_tokens, stop_ids
             )
         )
 
@@ -512,14 +424,6 @@ def dflash(
     if block_size is not None:
         raise ValueError(f"{draft_model_path} drafts blocks of its training size.")
     return DSpark(target_model_path, draft_model_path, device, torch_dtype=torch_dtype)
-
-
-def _residual_sample(target_probs: torch.Tensor, draft_probs: torch.Tensor):
-    """Sample from max(p - q, 0), or from p where that has no mass (DeepSpec)."""
-    residual = (target_probs - draft_probs).clamp_min(0.0)
-    mass = residual.sum(dim=-1, keepdim=True)
-    residual = torch.where(mass <= 1e-8, target_probs, residual)
-    return torch.multinomial(residual, 1)[:, 0]
 
 
 class DSpark(nn.Module):
@@ -591,7 +495,7 @@ class DSpark(nn.Module):
         prev = block[:, 0]
         for i in range(block.shape[1]):
             logits.append(drafter.step_logits(base_logits[:, i], prev))
-            prev = _sample(logits[-1], temperature)
+            prev = sample_tokens(logits[-1], temperature)
             tokens.append(prev)
         tokens, logits = torch.stack(tokens, dim=1), torch.stack(logits, dim=1)
         if self.confidence_threshold > 0:
@@ -609,95 +513,16 @@ class DSpark(nn.Module):
         generation_config: GenerationConfig | None = None,
         max_new_tokens: int | None = None,
     ) -> SpeculativeOutput:
-        """DeepSpec block speculative decoding of one prompt of shape (1, length).
-
-        The target verifies each block by speculative (rejection) sampling with
-        the drafter's probabilities; greedy decoding accepts draft tokens while
-        they equal the target's argmax.
-        """
-        generation_config = generation_config or GenerationConfig()
-        max_new_tokens = max_new_tokens or generation_config.max_new_tokens
-        temperature = 0.0
-        if generation_config.do_sample:
-            temperature = generation_config.temperature
-            if not temperature > 0:
-                raise ValueError("Sampling requires a temperature > 0.")
-            if generation_config.top_k or (generation_config.top_p or 1.0) < 1.0:
-                raise ValueError("DSpark sampling supports no top-k/top-p.")
-        target, drafter, device = self.target, self.drafter, inputs.device
-        block_size, prompt_len = drafter.block_size, inputs.shape[1]
-        stop_token_ids = _stop_token_ids(generation_config, target, device)
-        max_length = prompt_len + max_new_tokens
-        output_ids = torch.full(
-            (1, max_length + block_size + 1),
-            drafter.mask_token_id,
-            dtype=torch.long,
-            device=device,
-        )
-        position_ids = torch.arange(output_ids.shape[1], device=device)[None]
-        target_cache, draft_cache = DynamicCache(), DynamicCache()
-
-        rounds = _Rounds(device)
-        output = target(
+        """DeepSpec block speculative decoding of one prompt of shape (1, length)
+        (`block_speculative_generate`)."""
+        return block_speculative_generate(
+            self.target,
             inputs,
-            position_ids=position_ids[:, :prompt_len],
-            past_key_values=target_cache,
-            use_cache=True,
-            logits_to_keep=1,
-            output_hidden_states=True,
-        )
-        output_ids[:, :prompt_len] = inputs
-        output_ids[:, prompt_len] = _sample(output.logits[:, -1], temperature)
-        context = drafter.context_features(output.hidden_states)
-        # Position `start` holds the last verified token, which heads each block.
-        start = prompt_len
-        done = bool(torch.isin(output_ids[0, start], stop_token_ids))
-        while not done and start < max_length:
-            block = output_ids[:, start : start + block_size].clone()
-            block[:, 1:] = drafter.mask_token_id
-            with rounds.drafting():
-                tokens, logits = self._draft(
-                    block, context, position_ids, draft_cache, start, temperature
-                )
-            num_drafted = tokens.shape[1]
-            output = target(
-                torch.cat([block[:, :1], tokens], dim=1),
-                position_ids=position_ids[:, start : start + num_drafted + 1],
-                past_key_values=target_cache,
-                use_cache=True,
-                output_hidden_states=True,
-            )
-            if temperature == 0:
-                posterior = output.logits.argmax(dim=-1)
-                matches = tokens == posterior[:, :num_drafted]
-                accepted = int(matches.cumprod(dim=1).sum())
-                next_token = posterior[:, accepted]
-            else:
-                target_probs = (output.logits.float() / temperature).softmax(dim=-1)
-                draft_probs = (logits.float() / temperature).softmax(dim=-1)
-                p = target_probs[:, :num_drafted].gather(-1, tokens[..., None])[..., 0]
-                q = draft_probs.gather(-1, tokens[..., None])[..., 0].clamp_min(1e-8)
-                accept = torch.rand_like(p) < (p / q).clamp(max=1.0)
-                accepted = int(accept.long().cumprod(dim=1).sum())
-                if accepted < num_drafted:
-                    next_token = _residual_sample(
-                        target_probs[:, accepted], draft_probs[:, accepted]
-                    )
-                else:
-                    next_token = torch.multinomial(target_probs[:, -1], 1)[:, 0]
-            output_ids[:, start + 1 : start + accepted + 1] = tokens[:, :accepted]
-            output_ids[:, start + accepted + 1] = next_token
-            rounds.add(
-                num_drafted, _accepted_until_stop(tokens[0, :accepted], stop_token_ids)
-            )
-            start += accepted + 1
-            target_cache.crop(start)
-            context = drafter.context_features(output.hidden_states)[:, : accepted + 1]
-            done = bool(
-                torch.isin(output_ids[0, prompt_len : start + 1], stop_token_ids).any()
-            )
-        return rounds.output(
-            _truncate(
-                output_ids[:, : start + 1], prompt_len, max_new_tokens, stop_token_ids
-            )
+            generation_config,
+            max_new_tokens,
+            block_size=self.drafter.block_size,
+            mask_token_id=self.drafter.mask_token_id,
+            context_features=self.drafter.context_features,
+            draft=self._draft,
+            name="DSpark",
         )

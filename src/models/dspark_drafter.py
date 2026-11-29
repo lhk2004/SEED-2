@@ -1,10 +1,11 @@
 """DeepSpec block drafter (DSpark, and DeepSpec-trained DFlash) for Qwen3 targets.
 
-Inference-only port of `Qwen3DSparkModel` from DeepSpec
+Port of `Qwen3DSparkModel` from DeepSpec
 (https://github.com/deepseek-ai/DeepSpec, commit 005e03b, MIT License,
 Copyright (c) DeepSeek-AI): deepspec/modeling/dspark/qwen3/modeling.py,
-markov_head.py, and common.py. Training-only code (anchor sampling, flex-attention
-masks, losses) is omitted. DeepSpec itself requires transformers 5.
+markov_head.py, and common.py. `DSparkDrafter` is inference-only; SEED
+(`src.models.seed`) trains the DFlash backbone layers with DeepSpec's training
+recipe. DeepSpec itself requires transformers 5.
 
 The drafter reads features of the target's hidden states and fills a block that
 starts with the last verified token, followed by mask tokens, in one forward
@@ -54,6 +55,20 @@ def load_drafter_config(path: str) -> Qwen3Config:
     return config
 
 
+def build_target_layer_ids(num_target_layers: int, num_draft_layers: int) -> list[int]:
+    """DFlash's choice of target layers to read (z-lab's `build_target_layer_ids`):
+    evenly spaced from layer 1 to layer ``num_target_layers - 3``. It gives the
+    layers of DeepSpec's DFlash configs: [1, 9, 17, 25, 33] for Qwen3-4B/8B,
+    [1, 10, 19, 28, 37] for Qwen3-14B."""
+    if num_draft_layers == 1:
+        return [num_target_layers // 2]
+    start, end = 1, num_target_layers - 3
+    return [
+        int(round(start + i * (end - start) / (num_draft_layers - 1)))
+        for i in range(num_draft_layers)
+    ]
+
+
 def _apply_rotary_pos_emb(q, k, cos, sin):
     """Queries cover only the block, the last positions of the keys."""
     cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
@@ -65,7 +80,7 @@ def _apply_rotary_pos_emb(q, k, cos, sin):
 
 class DSparkAttention(nn.Module):
     """Block queries attend, without a causal mask, to the cached and new target
-    features and to the whole block."""
+    features and to the whole block (or as ``attention_mask`` allows)."""
 
     def __init__(self, config: Qwen3Config, layer_idx: int):
         super().__init__()
@@ -90,8 +105,12 @@ class DSparkAttention(nn.Module):
         hidden_states: torch.Tensor,
         context: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        past_key_values: Cache,
+        past_key_values: Cache | None = None,
+        attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """``past_key_values`` (inference) holds the keys/values of earlier
+        context features; ``attention_mask`` (training), boolean of shape
+        (batch, 1, q_len, context_len + q_len), says which keys a query sees."""
         bsz, q_len = hidden_states.shape[:-1]
         kv_len = context.shape[1] + q_len
         q = self.q_proj(hidden_states).view(bsz, q_len, -1, self.head_dim)
@@ -101,9 +120,10 @@ class DSparkAttention(nn.Module):
         k = self.k_norm(k.view(bsz, kv_len, -1, self.head_dim)).transpose(1, 2)
         v = v.view(bsz, kv_len, -1, self.head_dim).transpose(1, 2)
         q, k = _apply_rotary_pos_emb(q, k, *position_embeddings)
-        k, v = past_key_values.update(k, v, self.layer_idx)
+        if past_key_values is not None:
+            k, v = past_key_values.update(k, v, self.layer_idx)
         output, _ = sdpa_attention_forward(
-            self, q, k, v, None, scaling=self.scaling, is_causal=False
+            self, q, k, v, attention_mask, scaling=self.scaling, is_causal=False
         )
         return self.o_proj(output.reshape(bsz, q_len, -1))
 
@@ -118,14 +138,47 @@ class DSparkDecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps
         )
 
-    def forward(self, hidden_states, context, position_embeddings, past_key_values):
+    def forward(
+        self,
+        hidden_states,
+        context,
+        position_embeddings,
+        past_key_values=None,
+        attention_mask=None,
+    ):
         hidden_states = hidden_states + self.self_attn(
             self.input_layernorm(hidden_states),
             context,
             position_embeddings,
             past_key_values,
+            attention_mask,
         )
         return hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
+
+
+def backbone_forward(
+    drafter: nn.Module,
+    hidden_states: torch.Tensor,
+    context: torch.Tensor,
+    position_ids: torch.LongTensor,
+    past_key_values: Cache | None = None,
+    attention_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """DeepSpec's `_forward_backbone` with the ``fc``, ``hidden_norm``,
+    ``rotary_emb``, ``layers``, and ``norm`` of ``drafter`` (`DSparkDrafter` or
+    SEED's drafter): the normalized block states.
+
+    ``hidden_states`` are the block's input embeddings, ``context`` the
+    concatenated target features of the tokens before it (not yet in
+    ``past_key_values``), and ``position_ids`` covers the context, then the block.
+    """
+    context = drafter.hidden_norm(drafter.fc(context))
+    position_embeddings = drafter.rotary_emb(hidden_states, position_ids)
+    for layer in drafter.layers:
+        hidden_states = layer(
+            hidden_states, context, position_embeddings, past_key_values, attention_mask
+        )
+    return drafter.norm(hidden_states)
 
 
 class MarkovHead(nn.Module):
@@ -205,14 +258,9 @@ class DSparkDrafter(Qwen3PreTrainedModel):
     ) -> torch.Tensor:
         """Backbone over a block; `context` holds the target features not yet in
         `past_key_values`, and `position_ids` covers them and the block."""
-        hidden_states = self.embed_tokens(block_ids)
-        context = self.hidden_norm(self.fc(context))
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
-        for layer in self.layers:
-            hidden_states = layer(
-                hidden_states, context, position_embeddings, past_key_values
-            )
-        return self.norm(hidden_states)
+        return backbone_forward(
+            self, self.embed_tokens(block_ids), context, position_ids, past_key_values
+        )
 
     def step_logits(
         self, base_logits: torch.Tensor, prev_token_ids: torch.LongTensor

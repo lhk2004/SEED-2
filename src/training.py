@@ -1,7 +1,6 @@
 """Composer integration: model wrapper, metrics, and the best-checkpoint callback."""
 
 import logging
-import math
 from typing import Any, Literal
 
 import torch
@@ -13,6 +12,7 @@ from composer.utils import get_save_filename
 from torchmetrics import Metric
 
 from src.models.common import LMOutput
+from src.models.seed import SEED
 
 log = logging.getLogger(__name__)
 
@@ -35,43 +35,33 @@ class Loss(Metric):
         return self.sum_loss / self.total_batches
 
 
-class NLL(Metric):
-    """Mean next-token negative log-likelihood over all loss tokens."""
+class AcceptedTokensPerPass(Metric):
+    """Tokens gained per target forward pass (DFlash's acceptance length tau:
+    accepted draft tokens + 1) of greedy decoding, over all rounds
+    (`SEED._greedy_rounds`)."""
 
     full_state_update = False
 
     def __init__(self, dist_sync_on_step: bool = False):
         super().__init__(dist_sync_on_step=dist_sync_on_step)
-        self.add_state("mean_nll", default=torch.tensor(0.0), dist_reduce_fx="sum")
-        self.add_state("weight", default=torch.tensor(0), dist_reduce_fx="sum")
+        self.add_state("total_tokens", default=torch.tensor(0), dist_reduce_fx="sum")
+        self.add_state("total_blocks", default=torch.tensor(0), dist_reduce_fx="sum")
 
     def update(self, output: LMOutput, target: Any = None) -> None:
-        nlls, mask = output["nlls"], output["loss_mask"]
-        if nlls.numel() == 0:
-            return
-        self.mean_nll += (nlls * mask).sum()
-        if self.weight.dtype != mask.dtype:
-            self.weight = self.weight.to(mask.dtype)
-        self.weight += mask.sum()
+        accepted_tokens = output["accepted_tokens"]
+        self.total_tokens += accepted_tokens.sum()
+        self.total_blocks += accepted_tokens.numel()
 
     def compute(self) -> torch.Tensor:
-        return self.mean_nll / self.weight
+        return self.total_tokens / self.total_blocks
 
 
-class BPD(NLL):
-    """Bits per token."""
-
-    def compute(self) -> torch.Tensor:
-        return self.mean_nll / self.weight / math.log(2)
-
-
-class Perplexity(NLL):
-    def compute(self) -> torch.Tensor:
-        return torch.exp(self.mean_nll / self.weight)
-
-
-def _metrics() -> dict[str, Metric]:
-    return {m.__class__.__name__: m for m in (Loss(), NLL(), BPD(), Perplexity())}
+def _metrics(model: torch.nn.Module, is_train: bool) -> dict[str, Metric]:
+    """The loss; in evaluation of SEED also the tokens per target forward pass."""
+    metrics = [Loss()]
+    if isinstance(model, SEED) and not is_train:
+        metrics.append(AcceptedTokensPerPass())
+    return {m.__class__.__name__: m for m in metrics}
 
 
 class ComposerLM(ComposerModel):
@@ -80,8 +70,8 @@ class ComposerLM(ComposerModel):
     def __init__(self, model: torch.nn.Module):
         super().__init__()
         self.model = model
-        self.train_metrics = _metrics()
-        self.val_metrics = _metrics()
+        self.train_metrics = _metrics(model, is_train=True)
+        self.val_metrics = _metrics(model, is_train=False)
 
     def forward(self, batch: dict[str, torch.Tensor]) -> LMOutput:
         return self.model(**batch)

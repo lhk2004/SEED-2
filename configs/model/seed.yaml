@@ -1,10 +1,11 @@
+# SEED: DeepSpec's DFlash drafter on a frozen target (src/models/seed.py).
 _target_: src.models.seed.SEED
 pretrained_model_name_or_path: ${pretrained_model_name_or_path}  # target (verifier)
-max_seq_length: ${max_seq_length}
-block_size: 8
-num_draft_layers: 2
-lora_rank: 32
-lora_alpha: 64.0
-lora_dropout: 0.0
+block_size: 7  # positions per block: the anchor + 6 [MASK]s; drafts 7 tokens
+num_draft_layers: 5
+target_layer_ids: null  # null: DFlash's spacing ([1, 9, 17, 25, 33] for Qwen3-4B/8B)
+mask_token_id: 151669  # [MASK] embedding row (unused by Qwen3's tokenizer)
+num_anchors: 512  # blocks per sequence with random anchors
+anchor_sampling: random  # random | fixed (every block_size-th position)
+loss_decay_gamma: 4.0  # draft token k of a block gets weight exp(-k / gamma); null = uniform
 torch_dtype: bfloat16
-train_on_context: false

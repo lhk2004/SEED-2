@@ -1,4 +1,4 @@
-# Training config (scripts/train.py). See bash_scripts/run_train_seed_tulu3_lora.sh.
+# Training config (scripts/train.py). See bash_scripts/run_train_seed_tulu3.sh.
 defaults:
   - model: seed
   - _self_
@@ -6,7 +6,7 @@ defaults:
 run_name: ???
 seed: 1
 pretrained_model_name_or_path: ???
-max_seq_length: ???  # examples are padded to this length
+max_seq_length: ???  # longest example (batches are padded to their longest)
 
 tokenizer:
   _target_: transformers.AutoTokenizer.from_pretrained
@@ -26,6 +26,7 @@ eval_dataset:
 collator:
   _target_: src.data.PaddingCollator
   max_length: ${max_seq_length}
+  padding: longest  # longest | max_length
 
 training:
   global_batch_size: 512
@@ -66,6 +67,7 @@ composer:
     save_metrics: false
     load_path: null  # checkpoint to start from
     load_weights_only: false
+    load_strict_model_weights: false  # SEED checkpoints omit the frozen target
     autoresume: true
     python_log_level: null
     dist_timeout: 600.0

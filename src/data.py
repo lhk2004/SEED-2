@@ -8,6 +8,7 @@ import os
 from typing import Any
 
 import torch
+from composer.core.data_spec import default_split_batch
 from datasets import Dataset, load_from_disk
 from transformers import DataCollatorWithPadding, PreTrainedTokenizerBase
 
@@ -19,28 +20,50 @@ def load_preprocessed_dataset(dataset_path: str) -> Dataset:
 
 
 class PaddingCollator:
-    """Pad every example (including its `context_mask`) to `max_length`."""
+    """Right-pad the examples (including their `context_mask`) to the longest
+    one (``padding="longest"``) or to ``max_length`` (``"max_length"``)."""
 
-    def __init__(self, tokenizer: PreTrainedTokenizerBase, max_length: int):
+    def __init__(
+        self,
+        tokenizer: PreTrainedTokenizerBase,
+        max_length: int,
+        padding: str = "longest",
+    ):
+        if tokenizer.padding_side != "right":
+            raise ValueError("Training batches must be right-padded.")
+        if padding not in ("longest", "max_length"):
+            raise ValueError("padding must be 'longest' or 'max_length'.")
         self.pad = DataCollatorWithPadding(
             tokenizer=tokenizer,
-            padding="max_length",
+            padding=padding,
             max_length=max_length,
             return_tensors="pt",
         )
-        self.padding_side = tokenizer.padding_side
         self.max_length = max_length
 
     def __call__(self, features: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
+        if any(len(f["input_ids"]) > self.max_length for f in features):
+            raise ValueError(f"An example is longer than {self.max_length} tokens.")
         context_mask = [f.pop("context_mask", None) for f in features]
         batch = self.pad(features)
         if all(c is not None for c in context_mask):
             context_mask = torch.nn.utils.rnn.pad_sequence(
                 context_mask, batch_first=True
-            )[..., : self.max_length]
-            padding = self.max_length - context_mask.shape[-1]
-            batch["context_mask"] = torch.nn.functional.pad(
-                context_mask,
-                (0, padding) if self.padding_side == "right" else (padding, 0),
             )
+            padding = batch["input_ids"].shape[-1] - context_mask.shape[-1]
+            batch["context_mask"] = torch.nn.functional.pad(context_mask, (0, padding))
         return batch
+
+
+def split_and_trim_batch(
+    batch: dict[str, torch.Tensor], microbatch_size: int
+) -> list[dict[str, torch.Tensor]]:
+    """Composer `split_batch`: split a right-padded batch into micro-batches and
+    drop the padding columns each micro-batch does not need."""
+    microbatches = []
+    for microbatch in default_split_batch(batch, microbatch_size):
+        length = int(microbatch["attention_mask"].sum(dim=1).max())
+        microbatches.append(
+            {key: value[:, :length] for key, value in microbatch.items()}
+        )
+    return microbatches

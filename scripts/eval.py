@@ -13,7 +13,7 @@ from omegaconf import DictConfig, OmegaConf
 from transformers import AutoModelForCausalLM
 
 from src.checkpoint import load_model_from_run
-from src.evaluation.lm_eval_adapter import LMEvalAdapter, build_stopping_criteria
+from src.evaluation.lm_eval_adapter import LMEvalAdapter
 from src.models.seed import SEED
 from src.utils import count_parameters, format_number, register_resolvers, set_seed
 
@@ -26,8 +26,10 @@ def load_model(cfg: DictConfig, device: torch.device) -> torch.nn.Module:
         return hydra.utils.instantiate(cfg.baseline, device=device)
     if os.path.exists(os.path.join(cfg.model_path, "config.yaml")):
         model = load_model_from_run(cfg.model_path, cfg.ckpt_file, device=device)
-        if cfg.merge_lora and isinstance(model, SEED):
-            model.drafter.merge_lora()
+        if isinstance(model, SEED):
+            # Trained with float32 weights; drafts in the target's dtype, like
+            # DeepSpec's released drafters.
+            model.drafter.to(model.target.dtype)
         return model
     kwargs = {} if cfg.torch_dtype is None else {"torch_dtype": cfg.torch_dtype}
     model = AutoModelForCausalLM.from_pretrained(
@@ -58,9 +60,6 @@ def main(cfg: DictConfig) -> None:
         tokenizer,
         generation_config=hydra.utils.instantiate(cfg.generation_config),
         max_new_tokens=cfg.max_new_tokens,
-        stopping_criteria=build_stopping_criteria(
-            list(cfg.stopping_criteria), tokenizer, cfg.max_new_tokens
-        ),
         seed_decoding=OmegaConf.to_container(cfg.seed_decoding),
         chat_template_kwargs=OmegaConf.to_container(cfg.chat_template_kwargs),
         throughput_warmup=cfg.throughput_warmup,

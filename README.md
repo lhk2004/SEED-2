@@ -1,11 +1,25 @@
 # SEED-2
 
-Speculative decoding with a LoRA drafter on top of a frozen target LLM. The
-target (verifier) is an unmodified pretrained causal LM. The drafter reuses its
-last few decoder layers, final norm, and LM head with LoRA adapters, and attends
-to the target's KV cache for already-verified tokens. Only the adapters are
-trained. An autoregressive (AR) baseline and the EAGLE-3, DFlash, and DSpark
-speculative decoding baselines are included for comparison.
+Speculative decoding with a block drafter on top of a frozen target LLM. The
+target (verifier) is an unmodified pretrained causal LM. SEED's drafter, its
+training, and its decoding are currently those of DeepSpec's DFlash
+([deepseek-ai/DeepSpec](https://github.com/deepseek-ai/DeepSpec) at commit
+005e03b, i.e. DSpark without its Markov and confidence heads):
+
+- The drafter fills a block `[last verified token, [MASK] x 6]` in one forward
+  pass. Each position predicts the token after it, so a block of 7 drafts 7 tokens.
+- It has 5 freshly initialized decoder layers that read the hidden states of
+  target layers `[1, 9, 17, 25, 33]` (Qwen3-4B/8B), and it shares the target's
+  frozen embeddings and LM head.
+- Training: the frozen target runs once per sequence. Up to 512 random anchors
+  among the response tokens each start a block that sees the target features
+  before the anchor (`ANCHOR_SAMPLING=fixed`: non-overlapping blocks at every 7th
+  position). The loss is cross-entropy with weight exp(-k/4) on draft token k.
+- Decoding is DeepSpec's loop, shared with the DSpark/DFlash baselines.
+
+Only the drafter is trained and saved. An autoregressive (AR) baseline and the
+EAGLE-3, DFlash, and DSpark speculative decoding baselines are included for
+comparison.
 
 ## Layout
 
@@ -14,12 +28,13 @@ bash_scripts/   entry points (see below)
 configs/        Hydra configs: train.yaml, eval.yaml, model/, task/
 scripts/        train.py, eval.py, data/ (dataset generation + tokenization)
 src/
-  models/       seed.py (SEED, Drafter), lora.py, ar.py, common.py,
+  models/       seed.py (SEED, Drafter), ar.py, common.py,
+                speculative.py (outputs, statistics, DeepSpec's decoding loop),
                 baselines.py (EAGLE-3, DFlash, DSpark, evaluated like SEED),
                 dspark_drafter.py (port of DeepSpec's drafter)
-  data.py       tokenized datasets and the padding collator
+  data.py       tokenized datasets, the padding collator, micro-batch trimming
   training.py   Composer wrapper, metrics, best-checkpoint callback
-  checkpoint.py loading trained runs (including runs saved by older versions)
+  checkpoint.py loading trained runs
   evaluation/   lm-eval-harness adapter, GSM8K / MATH-500 answer scoring
 ```
 
@@ -40,8 +55,8 @@ variables (see the top of each script); extra Hydra overrides can be appended.
 | Script | Purpose |
 | --- | --- |
 | `generate_tulu3_selfdistill_advanced.sh` | Self-distill Tulu 3 responses with vLLM |
-| `run_train_seed_tulu3_lora.sh` | Tokenize the distilled data (if needed) and train the SEED drafter |
-| `evaluate_{gsm8k,math500,humaneval,mbpp}_lora.sh` | Evaluate a SEED run (`MODEL_PATH=<run dir>`) |
+| `run_train_seed_tulu3.sh` | Tokenize the distilled data (if needed) and train the SEED drafter (DeepSpec's DFlash recipe) |
+| `evaluate_math500_seed.sh` | Evaluate a SEED run (`MODEL_PATH=<run dir>`) |
 | `evaluate_{gsm8k,math500,humaneval,mbpp}.sh` | Evaluate the untuned model with plain autoregressive decoding |
 | `evaluate_math500_{eagle3,dflash,dspark}.sh` | Evaluate the EAGLE-3 / DFlash / DSpark baselines (public Qwen3-4B/8B drafters; see below) |
 

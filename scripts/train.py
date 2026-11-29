@@ -1,6 +1,6 @@
 """Train a SEED (or AR) model with Composer.
 
-Usage: see bash_scripts/run_train_seed_tulu3_lora.sh; configuration in
+Usage: see bash_scripts/run_train_seed_tulu3.sh; configuration in
 configs/train.yaml.
 """
 
@@ -8,9 +8,11 @@ import logging
 
 import hydra
 import torch.distributed
+from composer.core import DataSpec
 from composer.utils import dist, reproducibility
 from omegaconf import DictConfig, OmegaConf
 
+from src.data import split_and_trim_batch
 from src.training import ComposerLM
 from src.utils import (
     count_parameters,
@@ -42,13 +44,15 @@ def main(cfg: DictConfig) -> None:
 
     def dataloader(dataset_cfg: DictConfig, loader_cfg: DictConfig, train: bool):
         dataset = hydra.utils.instantiate(dataset_cfg)
-        return hydra.utils.instantiate(
+        loader = hydra.utils.instantiate(
             loader_cfg,
             _convert_="partial",
             dataset=dataset,
             collate_fn=collator,
             sampler=dist.get_sampler(dataset, shuffle=train, drop_last=train),
         )
+        # Micro-batches are padded only to their own longest example.
+        return DataSpec(loader, split_batch=split_and_trim_batch)
 
     train_dataloader = dataloader(cfg.train_dataset, cfg.train_dataloader, train=True)
     eval_dataloader = dataloader(cfg.eval_dataset, cfg.eval_dataloader, train=False)
@@ -69,7 +73,9 @@ def main(cfg: DictConfig) -> None:
         train_dataloader=train_dataloader,
         eval_dataloader=eval_dataloader,
         optimizers=hydra.utils.instantiate(
-            composer_cfg.optimizer, _convert_="all", params=model.parameters()
+            composer_cfg.optimizer,
+            _convert_="all",
+            params=[p for p in model.parameters() if p.requires_grad],
         ),
         schedulers=hydra.utils.instantiate(composer_cfg.lr_scheduler),
         algorithms=list(hydra.utils.instantiate(composer_cfg.algorithms).values()),

@@ -1,5 +1,5 @@
 from src.models.ar import AR
-from src.models.seed import SEED, SpeculativeOutput
-from src.models.seed_diffusion import SEEDDiffusion
+from src.models.seed import SEED
+from src.models.speculative import SpeculativeOutput
 
-__all__ = ["AR", "SEED", "SEEDDiffusion", "SpeculativeOutput"]
+__all__ = ["AR", "SEED", "SpeculativeOutput"]

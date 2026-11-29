@@ -13,13 +13,7 @@ import numpy as np
 import torch
 from lm_eval.api.model import LM
 from tqdm import tqdm
-from transformers import (
-    GenerationConfig,
-    PreTrainedTokenizerBase,
-    StoppingCriteria,
-    StoppingCriteriaList,
-)
-from transformers.generation import EosTokenCriteria, MaxLengthCriteria
+from transformers import GenerationConfig, PreTrainedTokenizerBase
 
 from src.models.baselines import EAGLE3, DFlash, DSpark
 from src.models.seed import SEED
@@ -27,50 +21,6 @@ from src.models.seed import SEED
 MATH_INSTRUCTION = (
     "Please reason step by step, and put your final answer within $\\boxed{}$."
 )
-
-
-class RegexStoppingCriteria(StoppingCriteria):
-    """Stop once the decoded text contains a match of `pattern`."""
-
-    def __init__(self, tokenizer: PreTrainedTokenizerBase, pattern: str):
-        self.tokenizer = tokenizer
-        self.pattern = pattern
-
-    def __call__(
-        self, input_ids: torch.LongTensor, scores=None, **kwargs
-    ) -> torch.BoolTensor:
-        if input_ids.numel() == 0:
-            return torch.tensor([False], device=input_ids.device, dtype=torch.bool)
-        texts = (
-            self.tokenizer.batch_decode(input_ids)
-            if input_ids.ndim > 1
-            else [self.tokenizer.decode(input_ids)]
-        )
-        matches = [len(re.findall(self.pattern, text)) > 0 for text in texts]
-        return torch.tensor(matches, device=input_ids.device, dtype=torch.bool)
-
-
-def build_stopping_criteria(
-    names: list[str], tokenizer: PreTrainedTokenizerBase, max_new_tokens: int
-) -> StoppingCriteriaList | None:
-    """SEED stopping criteria (they see only the generated tokens).
-
-    Names: `eos`, `max_new_tokens`, and `boxed_answer` (stop after the first
-    `\\boxed{...}`).
-    """
-    factories = {
-        "eos": lambda: EosTokenCriteria(eos_token_id=tokenizer.eos_token_id),
-        "max_new_tokens": lambda: MaxLengthCriteria(max_length=max_new_tokens),
-        "boxed_answer": lambda: RegexStoppingCriteria(tokenizer, r"\\boxed\{.*?\}"),
-    }
-    unknown = set(names) - set(factories)
-    if unknown:
-        raise ValueError(
-            f"Unknown stopping criteria {sorted(unknown)}; use {list(factories)}."
-        )
-    return (
-        StoppingCriteriaList([factories[name]() for name in names]) if names else None
-    )
 
 
 def truncate_response(response: str, until: list[str], eos_token: str) -> str:
@@ -183,7 +133,6 @@ class LMEvalAdapter(LM):
         tokenizer: PreTrainedTokenizerBase,
         generation_config: GenerationConfig,
         max_new_tokens: int,
-        stopping_criteria: StoppingCriteriaList | None = None,
         seed_decoding: dict[str, Any] | None = None,
         chat_template_kwargs: dict[str, Any] | None = None,
         throughput_warmup: int = 100,
@@ -195,9 +144,8 @@ class LMEvalAdapter(LM):
                 with Hugging Face `generate`.
             generation_config: Sampling settings (`do_sample`, `temperature`, ...).
                 Used as given: the model's own generation defaults never apply.
-            stopping_criteria: Used by SEED only; the baselines and Hugging Face
-                generation stop via `generation_config` (EOS) and `max_new_tokens`.
-            seed_decoding: Extra `SEED.generate` options (block size, ...).
+                Generation stops at its EOS or after `max_new_tokens`.
+            seed_decoding: Extra `SEED.generate` options (`block_size`).
             chat_template_kwargs: Passed to `tokenizer.apply_chat_template`.
             throughput_warmup: Samples excluded from the mean throughput.
         """
@@ -206,7 +154,6 @@ class LMEvalAdapter(LM):
         self.tokenizer = tokenizer
         self.generation_config = generation_config
         self.max_new_tokens = max_new_tokens
-        self.stopping_criteria = stopping_criteria
         self.seed_decoding = dict(seed_decoding or {})
         self.chat_template_kwargs = dict(chat_template_kwargs or {})
         self.throughput_warmup = throughput_warmup
@@ -245,21 +192,12 @@ class LMEvalAdapter(LM):
         )
 
     def _generate(self, input_ids: torch.LongTensor) -> tuple[torch.LongTensor, Any]:
-        if isinstance(self.model, SEED):
-            output = self.model.generate(
-                input_ids,
-                generation_config=self.generation_config,
-                stopping_criteria=self.stopping_criteria,
-                max_new_tokens=self.max_new_tokens,
-                disable_pbar=self.rank != 0,
-                **self.seed_decoding,
-            )
-            return output.sequences, output
-        if isinstance(self.model, EAGLE3 | DFlash | DSpark):
+        if isinstance(self.model, SEED | EAGLE3 | DFlash | DSpark):
             output = self.model.generate(
                 input_ids,
                 generation_config=self.generation_config,
                 max_new_tokens=self.max_new_tokens,
+                **(self.seed_decoding if isinstance(self.model, SEED) else {}),
             )
             return output.sequences, output
         sequences = self.model.generate(
