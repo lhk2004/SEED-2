@@ -7,7 +7,7 @@ source setup_env.sh
 set -u
 
 # A training run directory of bash_scripts/run_train_seed_tulu3.sh.
-MODEL_PATH=${MODEL_PATH:?Set MODEL_PATH to a SEED training run directory.}
+MODEL_PATH=${MODEL_PATH:-/data/shared_data/hankun/outputs/tulu3_4096_seed_block7_4b_dec5_anchors512_gamma4_lr6e-4_bsz512_20261128_220658}
 if [[ -n "${QWEN_MODEL:-}" ]]; then
   :  # the target (for its tokenizer) given explicitly
 elif [[ "${MODEL_PATH}" == *"1.7b"* ]]; then

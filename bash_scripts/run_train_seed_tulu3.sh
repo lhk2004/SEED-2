@@ -31,8 +31,8 @@ MAX_DURATION=${MAX_DURATION:-6ep}
 BATCH_SIZE=${BATCH_SIZE:-512}
 MICRO_BATCH_SIZE=${MICRO_BATCH_SIZE:-1}
 NUM_WORKERS=${NUM_WORKERS:-0}
-SAVE_INTERVAL=${SAVE_INTERVAL:-1000ba}
-EVAL_INTERVAL=${EVAL_INTERVAL:-1000ba}
+SAVE_INTERVAL=${SAVE_INTERVAL:-100ba}
+EVAL_INTERVAL=${EVAL_INTERVAL:-100ba}
 # DFlash loss decay: draft token k = 0..BLOCK_SIZE-1 of a block gets weight exp(-k/gamma)
 # (null = uniform). DeepSpec uses 4 for its blocks of 7; DFlash (App. A.1) 7/5/4 for 16/10/8.
 if [[ -z "${LOSS_DECAY_GAMMA:-}" ]]; then

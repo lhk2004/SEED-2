@@ -416,14 +416,19 @@ def dflash(
     torch_dtype: str = "bfloat16",
 ) -> "DFlash | DSpark":
     """The DFlash baseline: `DFlash` for z-lab's drafters, `DSpark` for DeepSpec's
-    (the DSpark architecture without Markov and confidence heads)."""
+    (the DSpark architecture without Markov and confidence heads). `block_size`:
+    positions per drafted block; None: the drafter's training block size."""
     if not is_deepspec_drafter(_draft_snapshot(draft_model_path, "config.json")):
         return DFlash(
             target_model_path, draft_model_path, device, block_size, torch_dtype
         )
-    if block_size is not None:
-        raise ValueError(f"{draft_model_path} drafts blocks of its training size.")
-    return DSpark(target_model_path, draft_model_path, device, torch_dtype=torch_dtype)
+    return DSpark(
+        target_model_path,
+        draft_model_path,
+        device,
+        torch_dtype=torch_dtype,
+        block_size=block_size,
+    )
 
 
 class DSpark(nn.Module):
@@ -434,6 +439,7 @@ class DSpark(nn.Module):
         device: torch.device | str,
         confidence_threshold: float = 0.0,
         torch_dtype: str = "bfloat16",
+        block_size: int | None = None,
     ):
         """
         Args:
@@ -442,7 +448,12 @@ class DSpark(nn.Module):
             confidence_threshold: Verify draft tokens only up to the first whose
                 predicted acceptance probability is below this; 0 verifies the
                 whole block, as in DeepSpec's evaluation.
+            block_size: Positions per drafted block (the anchor + block_size - 1
+                [MASK]s); None: the drafter's training block size. The drafter
+                attends over whatever block it is given, so other sizes run as is.
         """
+        if block_size is not None and block_size < 1:
+            raise ValueError("block_size must be positive (or None).")
         super().__init__()
         path = _draft_snapshot(draft_model_path)
         if not is_deepspec_drafter(path):
@@ -476,6 +487,7 @@ class DSpark(nn.Module):
         if confidence_threshold > 0 and self.drafter.confidence_head is None:
             raise ValueError(f"{draft_model_path} has no confidence head.")
         self.confidence_threshold = confidence_threshold
+        self.block_size = block_size or self.drafter.block_size
         self.to(device).eval()
         self.requires_grad_(False)
 
@@ -520,7 +532,7 @@ class DSpark(nn.Module):
             inputs,
             generation_config,
             max_new_tokens,
-            block_size=self.drafter.block_size,
+            block_size=self.block_size,
             mask_token_id=self.drafter.mask_token_id,
             context_features=self.drafter.context_features,
             draft=self._draft,

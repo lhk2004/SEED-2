@@ -145,7 +145,8 @@ class LMEvalAdapter(LM):
             generation_config: Sampling settings (`do_sample`, `temperature`, ...).
                 Used as given: the model's own generation defaults never apply.
                 Generation stops at its EOS or after `max_new_tokens`.
-            seed_decoding: Extra `SEED.generate` options (`block_size`).
+            seed_decoding: Extra `SEED.generate` options (`block_size`,
+                `refine_steps`, `unit_block_size`).
             chat_template_kwargs: Passed to `tokenizer.apply_chat_template`.
             throughput_warmup: Samples excluded from the mean throughput.
         """

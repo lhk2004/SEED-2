@@ -2,5 +2,5 @@
 _target_: src.models.baselines.dflash  # z-lab or DeepSpec (deepseek-ai/dflash_*) drafters
 target_model_path: ${model_path}
 draft_model_path: z-lab/Qwen3-4B-DFlash-b16  # trained for enable_thinking=false
-block_size: null  # null: the drafter's training block size (16)
+block_size: null  # positions per drafted block; null: the drafter's training block size (16 for z-lab b16, 7 for DeepSpec block7)
 torch_dtype: bfloat16

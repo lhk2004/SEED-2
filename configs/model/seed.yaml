@@ -9,3 +9,9 @@ num_anchors: 512  # blocks per sequence with random anchors
 anchor_sampling: random  # random | fixed (every block_size-th position)
 loss_decay_gamma: 4.0  # draft token k of a block gets weight exp(-k / gamma); null = uniform
 torch_dtype: bfloat16
+refine_steps: 1  # drafter passes per block; each later pass re-drafts from the previous one's tokens
+pattern: naive  # what a later pass reads of the previous one: naive | learn_proj | replace_mask
+remask_threshold: 0.5  # replace_mask: draft tokens whose probability is below this stay [MASK]
+init_drafter_path: null  # DeepSpec DFlash checkpoint to start from (e.g. deepseek-ai/dflash_qwen3_4b_block7)
+eval_chunk_size: null  # blocks per drafter forward in evaluation; null: num_anchors
+unit_block_size: null  # draft tokens per drafter call: a block's block_size drafts come from calls left to right; null: one call (DFlash)

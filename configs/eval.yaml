@@ -37,3 +37,5 @@ generation_config:
 # SEED only: options of SEED.generate (see bash_scripts/evaluate_math500_seed.sh)
 seed_decoding:
   block_size: null  # positions per drafted block; null: the training block size
+  refine_steps: null  # drafter passes per block; null: the training refine_steps
+  unit_block_size: null  # draft tokens per drafter call; null: the training unit_block_size
