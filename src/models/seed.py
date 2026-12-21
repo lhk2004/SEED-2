@@ -1,9 +1,9 @@
 """SEED: speculative decoding with a LoRA drafter on top of a frozen target LLM.
 
 The target is the unmodified pretrained causal LM; it verifies drafted tokens.
-The drafter shares the target's token embeddings and reuses copies of its last
-``num_draft_layers`` decoder layers, final norm, and LM head, each wrapped with
-LoRA. Drafter layer ``i`` attends to the target's KV cache at layer ``i`` for
+The drafter reuses copies of its last ``num_draft_layers`` decoder layers, wrapped
+with LoRA, and shares its frozen token embeddings, final norm, and LM head.
+Drafter layer ``i`` attends to the target's KV cache at layer ``i`` for
 already-verified tokens, plus to its own states for the tokens of the current
 draft.
 
@@ -25,7 +25,7 @@ from transformers.cache_utils import DynamicCache
 from transformers.generation import EosTokenCriteria, MaxLengthCriteria
 
 from src.models.common import LMOutput, loss_mask
-from src.models.lora import LoRALinear, add_lora_adapters, merge_lora_adapters
+from src.models.lora import add_lora_adapters, merge_lora_adapters
 
 
 def additive_mask(mask: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
@@ -62,11 +62,12 @@ def drafter_block_mask(seq_len: int, block_size: int) -> torch.BoolTensor:
 
 
 class Drafter(nn.Module):
-    """LoRA copies of the target's top decoder layers, final norm, and LM head.
+    """LoRA copies of the target's top decoder layers, then its final norm and LM
+    head (without LoRA).
 
     The frozen base weights are shared with the target (never copied or
     modified), even when its LM head is tied to the input embedding, until
-    `merge_lora` gives the drafter its own merged copy for inference.
+    `merge_lora` gives the drafter its own merged decoder layers for inference.
     """
 
     def __init__(
@@ -90,9 +91,12 @@ class Drafter(nn.Module):
         )
         self.norm = copy.deepcopy(target.model.norm, shared)
         self.rotary_emb = copy.deepcopy(target.model.rotary_emb, shared)
+        # A copied module holding the target's own weight. Registering the target's
+        # module itself would break resuming DDP runs: torch skips a module it has
+        # already visited when it loads a checkpoint.
+        self.lm_head = copy.deepcopy(target.lm_head, shared)
         for layer in self.layers:
             add_lora_adapters(layer, lora_rank, lora_alpha, lora_dropout)
-        self.lm_head = LoRALinear(target.lm_head, lora_rank, lora_alpha, lora_dropout)
 
     def merge_lora(self) -> None:
         """Fold the adapters into separate drafter weights in the target's dtype,
@@ -214,7 +218,9 @@ class SEED(nn.Module):
         attention_mask: torch.LongTensor | None = None,
         context_mask: torch.LongTensor | None = None,
     ) -> LMOutput:
-        """Next-token loss of the drafter, given the target's KV cache."""
+        """Next-token loss of the drafter, given the target's KV cache. In
+        evaluation mode, also the draft tokens the target accepts
+        (`_greedy_rounds`)."""
         if attention_mask is None:
             attention_mask = torch.ones_like(input_ids)
         if context_mask is None:
@@ -233,27 +239,16 @@ class SEED(nn.Module):
             causal[None, None] & attention_mask[:, None, None, :].bool(), torch.float
         )
         with torch.no_grad():
-            past_key_values = self.target.model(
+            target_output = self.target.model(
                 input_ids=input_ids,
                 attention_mask=target_mask,
                 position_ids=position_ids,
                 cache_position=position_ids[0],
                 past_key_values=None,
                 use_cache=True,
-            ).past_key_values
-
-        drafter_tokens = self._drafter_token_mask(attention_mask)
-        drafter_mask = (
-            self.block_mask[None, ...]
-            & torch.cat([attention_mask, drafter_tokens], dim=1)[:, None, :]
-            & drafter_tokens[..., None]
-        )[:, None, ...]
-        logits = self.drafter(
-            self.target.model.embed_tokens(self._drafter_input_ids(input_ids)),
-            attention_mask=additive_mask(drafter_mask, torch.float),
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-        )
+            )
+        past_key_values = target_output.past_key_values
+        logits = self._block_logits(input_ids, attention_mask, past_key_values)
 
         targets = input_ids[:, 1:]
         mask = loss_mask(
@@ -274,10 +269,125 @@ class SEED(nn.Module):
                 flat_logits, flat_targets, reduction="none"
             )
             loss = (flat_weights * token_losses).sum() / flat_weights.sum()
-        with torch.no_grad():
-            log_probs = torch.log_softmax(shifted_logits, dim=-1)
-            nlls = -log_probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1) * mask
-        return LMOutput(loss=loss, logits=logits, nlls=nlls, loss_mask=mask)
+        accepted_tokens = None
+        if not self.training:
+            accepted_tokens = self._greedy_rounds(
+                input_ids,
+                attention_mask,
+                context_mask,
+                past_key_values,
+                target_output.last_hidden_state,
+            )
+        return LMOutput(loss=loss, logits=logits, accepted_tokens=accepted_tokens)
+
+    def _block_logits(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: torch.LongTensor,
+        past_key_values: DynamicCache,
+        start: int = 0,
+    ) -> torch.Tensor:
+        """Drafter logits at positions ``start``, ``start + 1``, ..., split into
+        blocks of ``block_size`` positions from ``start`` on. A block attends to
+        the target's states (``past_key_values``) of all tokens before it and to
+        its own drafter states."""
+        seq_len = input_ids.shape[1]
+        num_queries = seq_len - start
+        earlier_blocks, own_block = self.block_mask[:num_queries].chunk(2, dim=1)
+        visible = torch.cat(
+            [
+                earlier_blocks.new_ones(num_queries, start),
+                earlier_blocks[:, :num_queries],
+                own_block[:, :num_queries],
+            ],
+            dim=1,
+        )
+        drafter_tokens = self._drafter_token_mask(attention_mask[:, start:])
+        drafter_mask = (
+            visible[None, ...]
+            & torch.cat([attention_mask, drafter_tokens], dim=1)[:, None, :]
+            & drafter_tokens[..., None]
+        )[:, None, ...]
+        return self.drafter(
+            self._block_inputs_embeds(input_ids, start),
+            attention_mask=additive_mask(drafter_mask, torch.float),
+            position_ids=torch.arange(start, seq_len, device=input_ids.device)[None, :],
+            past_key_values=past_key_values,
+        )
+
+    @torch.no_grad()
+    def _greedy_rounds(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: torch.LongTensor,
+        context_mask: torch.LongTensor,
+        past_key_values: DynamicCache,
+        hidden_states: torch.Tensor,
+    ) -> torch.LongTensor:
+        """Draft tokens the target accepts in each round of greedy decoding.
+
+        Replays `generate` along the responses with blocks of ``block_size`` draft
+        tokens (for SEED: without ``conf_seg`` and ``tree_attn``). A round accepts
+        the leading draft tokens that match the target's own argmax; the target's
+        correction/bonus token is not counted and starts the next round. The
+        rounds are those of real decoding if the responses are the target's greedy
+        output, as in the self-distilled data.
+
+        ``past_key_values`` (cropped here) and ``hidden_states`` are the target's
+        for ``input_ids``.
+        """
+        batch_size, seq_len = input_ids.shape
+        response = loss_mask(attention_mask, context_mask, include_context=False)
+        positions = torch.arange(seq_len, device=input_ids.device)
+        # The first round starts at the last prompt token; decoding ends at the
+        # last response token.
+        firsts = (response.argmax(dim=1) - 1).clamp_min(0)
+        lasts = (response * positions).amax(dim=1)
+        first, last = int(firsts.min()), int(lasts.max())
+
+        seq_len = min(last + self.block_size, seq_len)  # room for whole blocks
+        input_ids, attention_mask = input_ids[:, :seq_len], attention_mask[:, :seq_len]
+        past_key_values.crop(seq_len)
+        target_tokens = self.target.lm_head(hidden_states[:, first:seq_len]).argmax(-1)
+
+        # Accepted tokens of the block at every position, from block_size drafter
+        # passes that each cover every block_size-th position.
+        accepted = input_ids.new_zeros((batch_size, seq_len))
+        for start in range(first, min(first + self.block_size, last)):
+            drafts = self._block_logits(
+                input_ids, attention_mask, past_key_values, start
+            ).argmax(-1)
+            matches = (drafts == target_tokens[:, start - first :]).long()
+            matches = nn.functional.pad(
+                matches, (0, -matches.shape[1] % self.block_size)
+            )
+            blocks = matches.view(batch_size, -1, self.block_size)
+            accepted[:, start :: self.block_size] = blocks.cumprod(-1).sum(-1)
+
+        rounds = []
+        for row, position, end in zip(
+            accepted.tolist(), firsts.tolist(), lasts.tolist()
+        ):
+            while position < end:
+                rounds.append(min(row[position], end - position))
+                position += rounds[-1] + 1
+        return input_ids.new_tensor(rounds)
+
+    def _block_inputs_embeds(
+        self, input_ids: torch.LongTensor, start: int
+    ) -> torch.Tensor:
+        """Drafter input states at positions ``start``, ``start + 1``, ... in
+        `_block_logits`: the embeddings of `_drafter_input_ids`."""
+        return self.target.model.embed_tokens(
+            self._drafter_input_ids(input_ids[:, start:])
+        )
+
+    def _draft_inputs_embeds(
+        self, input_ids: torch.LongTensor, past_key_values: DynamicCache
+    ) -> torch.Tensor:
+        """Drafter input states of tokens following the cache, in
+        `_draft_logits`: their embeddings."""
+        return self.target.model.embed_tokens(input_ids)
 
     def _drafter_input_ids(self, input_ids: torch.LongTensor) -> torch.LongTensor:
         """Tokens the drafter embeds during training (the target and the loss
@@ -293,8 +403,7 @@ class SEED(nn.Module):
         self, num_targets: int, device: torch.device
     ) -> torch.Tensor | None:
         """Per-target loss weights of shape (num_targets,), or None for the plain
-        token mean. With weights, the loss is the weighted mean over loss tokens;
-        the `nlls` metric stays unweighted."""
+        token mean. With weights, the loss is the weighted mean over loss tokens."""
         return None
 
     def _target_forward(
@@ -342,7 +451,7 @@ class SEED(nn.Module):
                 self.target.dtype,
             )
         return self.drafter(
-            self.target.model.embed_tokens(input_ids),
+            self._draft_inputs_embeds(input_ids, past_key_values),
             attention_mask=attention_mask,
             position_ids=position_ids,
             past_key_values=past_key_values,

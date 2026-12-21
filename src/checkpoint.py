@@ -5,7 +5,8 @@ Composer checkpoints. The model weights extracted from a checkpoint are cached
 next to it as `<name>_weights_only.pt`.
 
 Runs saved before the codebase was restructured (`src.denoiser.diffusion.SEED`
-with a `LLMasEncoderDecoderFrozenTargetLoRA` backbone) are upgraded on load.
+with a `LLMasEncoderDecoderFrozenTargetLoRA` backbone) are upgraded on load. Runs
+whose drafter also has LoRA adapters on the LM head keep them.
 """
 
 import os
@@ -15,6 +16,8 @@ import hydra
 import torch
 import yaml
 from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
+
+from src.models.lora import LoRALinear
 
 _LEGACY_SEED = "src.denoiser.diffusion.SEED"
 _LEGACY_LORA_BACKBONE = "src.backbone.seed_lora.LLMasEncoderDecoderFrozenTargetLoRA"
@@ -61,8 +64,20 @@ def _upgrade_legacy_state_dict(state_dict: dict[str, torch.Tensor]) -> None:
                 break
 
 
-def _load_weights(model: torch.nn.Module, state_dict: dict[str, torch.Tensor]) -> None:
+def _load_weights(
+    model: torch.nn.Module,
+    state_dict: dict[str, torch.Tensor],
+    model_cfg: dict[str, Any],
+) -> None:
     _upgrade_legacy_state_dict(state_dict)
+    if "drafter.lm_head.lora_A" in state_dict:
+        # Trained before the drafter shared the target's LM head.
+        model.drafter.lm_head = LoRALinear(
+            model.target.lm_head,
+            model_cfg["lora_rank"],
+            model_cfg["lora_alpha"],
+            model_cfg["lora_dropout"],
+        )
     # Frozen weights must equal the freshly loaded pretrained ones; otherwise the
     # checkpoint was trained against a different base model.
     for name, param in model.named_parameters(remove_duplicate=False):
@@ -87,9 +102,8 @@ def load_model_from_run(
     """Build the model described by `run_dir/config.yaml` and load its weights."""
     with open(os.path.join(run_dir, "config.yaml")) as f:
         config = yaml.safe_load(f)
-    model = hydra.utils.instantiate(
-        _upgrade_legacy_model_config(config["model"]), _convert_="all"
-    )
+    model_cfg = _upgrade_legacy_model_config(config["model"])
+    model = hydra.utils.instantiate(model_cfg, _convert_="all")
 
     checkpoint_dir = os.path.join(run_dir, "checkpoints")
     weights_path = os.path.join(
@@ -97,7 +111,7 @@ def load_model_from_run(
     )
     if os.path.exists(weights_path):
         print(f"Loading cached weights-only checkpoint from: {weights_path}")
-        _load_weights(model, torch.load(weights_path, map_location="cpu"))
+        _load_weights(model, torch.load(weights_path, map_location="cpu"), model_cfg)
     else:
         checkpoint = torch.load(
             os.path.join(checkpoint_dir, ckpt_file),
@@ -108,7 +122,7 @@ def load_model_from_run(
         state_dict = checkpoint["state"]["model"]
         for prefix in ("module.", "model."):  # DDP / ComposerLM wrappers
             consume_prefix_in_state_dict_if_present(state_dict, prefix)
-        _load_weights(model, state_dict)
+        _load_weights(model, state_dict, model_cfg)
         print(f"Saving extracted weights to {weights_path}")
         torch.save(state_dict, weights_path)
         del checkpoint, state_dict

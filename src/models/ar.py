@@ -85,7 +85,7 @@ class AR(nn.Module):
         nlls = -torch.gather(log_probs, -1, labels).squeeze(-1) * mask
         # Mean over each sequence's tokens, then over sequences.
         loss = (nlls.sum(dim=-1) / mask.sum(dim=-1)).mean()
-        return LMOutput(loss=loss, logits=logits, nlls=nlls, loss_mask=mask)
+        return LMOutput(loss=loss, logits=logits)
 
     @torch.no_grad()
     def generate(
