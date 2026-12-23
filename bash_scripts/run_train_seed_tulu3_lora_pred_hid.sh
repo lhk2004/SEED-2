@@ -1,19 +1,28 @@
 #!/bin/bash
 # bash_scripts/run_train_seed_tulu3_lora.sh with predicted drafter inputs
 # (src/models/seed_pred_hid.py): the drafter reads the hidden states that a
-# trained, frozen hidden-state predictor z = W2 SiLU(W1 [e || h]) predicts for
-# its input tokens, instead of their raw token embeddings:
+# pretrained hidden-state predictor z = W2 SiLU(W1 [RMSNorm(e) || RMSNorm(h)])
+# predicts for its input tokens, instead of their raw token embeddings:
 #   first draft step: z_0 = P(e(anchor), target's layer-(L - N) state of the last verified token)
 #   later steps:      z_k = P(e(k-th token after the anchor), z_{k-1})
 # Training builds the same chain in every block of BLOCK_SIZE drafter positions.
 # Everything else (LoRA drafter, data, hyperparameters) is as in
 # run_train_seed_tulu3_lora.sh.
 #
-# The predictor must be trained for the same target and N_DECODER_LAYERS, with
-# bash_scripts/train_single_hidden_state_predictor.sh; PREDICTOR_CKPT is its
-# checkpoints/best-rank0.pt. Its weights are copied into the run directory
-# (predictor.pt) when a run starts, so later changes to PREDICTOR_CKPT do not
-# affect the run, its resumption, or evaluation.
+# TRAIN_PREDICTOR=1 (default) trains W1 and W2 together with the LoRA weights:
+# the drafter's next-token loss backpropagates through the chain, with the same
+# optimizer settings (LR etc.) for both. TRAIN_PREDICTOR=0 keeps the predictor
+# frozen and trains the LoRA weights only.
+#
+# The predictor must be pretrained for the same target and N_DECODER_LAYERS, with
+# bash_scripts/train_hidden_state_predictor.sh; PREDICTOR_CKPT is its run
+# directory (then checkpoints/best-rank0.pt is used) or a checkpoint file;
+# predictors trained with constant input scales instead of RMSNorm (run names with
+# "_ch<scale>") work too, and keep their constants. Its
+# weights are copied into the run directory (predictor.pt) when a run starts, so
+# later changes to PREDICTOR_CKPT do not affect the run, its resumption, or
+# evaluation. With TRAIN_PREDICTOR=1, predictor.pt is only the starting point;
+# the trained predictor is in the run's checkpoints, with the LoRA weights.
 #
 # Usage (any GPU count; BATCH_SIZE must be divisible by it):
 #   CUDA_VISIBLE_DEVICES=2 bash bash_scripts/run_train_seed_tulu3_lora_pred_hid.sh
@@ -35,7 +44,8 @@ DISTILL_FILE_STEM=${DISTILL_FILE_STEM:-tulu3_qwen3_4b}
 DISTILL_RAW_FILE=${DISTILL_RAW_FILE:-${DISTILL_DATA_ROOT}/${DISTILL_FILE_STEM}.jsonl}
 DISTILL_TOKENIZER_NAME_OR_PATH=${DISTILL_TOKENIZER_NAME_OR_PATH:-Qwen/Qwen3-4B}
 OUTPUT_ROOT=${OUTPUT_ROOT:-/data/shared_data/hankun/outputs}
-PREDICTOR_CKPT=${PREDICTOR_CKPT:-/data/shared_data/hankun/outputs/tulu3_4096_hidden_state_predictor_chain_ft_block16_4b_dec5_ch0.25_lr2e-3_bsz16_20261221_000700/checkpoints/best-rank0.pt}
+PREDICTOR_CKPT=${PREDICTOR_CKPT:-/data/shared_data/hankun/outputs/tulu3_4096_hidden_state_predictor_chain_block16_4b_dec2_ch0.22_lr2e-3_bsz16_20261221_113132/checkpoints/best-rank0.pt}
+TRAIN_PREDICTOR=${TRAIN_PREDICTOR:-1}  # 1: train the predictor with the LoRA weights. 0: keep it frozen
 BLOCK_SIZE=${BLOCK_SIZE:-16}
 N_DECODER_LAYERS=${N_DECODER_LAYERS:-2}  # must equal the predictor's
 LORA_RANK=${LORA_RANK:-512}
@@ -53,6 +63,15 @@ EVAL_INTERVAL=${EVAL_INTERVAL:-1000ba}
 # Sequences per evaluation: the first EVAL_SEQS of the eval split, or -1 for
 # all 8,946 (as run_train_seed_tulu3_lora.sh; ~2 h per evaluation on one L40S).
 EVAL_SEQS=${EVAL_SEQS:-512}
+
+case "${TRAIN_PREDICTOR}" in
+  1) TRAIN_PREDICTOR_ARG=true; MODE_TAG="_joint" ;;
+  0) TRAIN_PREDICTOR_ARG=false; MODE_TAG="" ;;
+  *) echo "TRAIN_PREDICTOR must be 0 or 1." >&2; exit 1 ;;
+esac
+if [[ -d "${PREDICTOR_CKPT}" ]]; then
+  PREDICTOR_CKPT="${PREDICTOR_CKPT}/checkpoints/best-rank0.pt"
+fi
 
 if [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]]; then
   NUM_VISIBLE_DEVICES=${NUM_VISIBLE_DEVICES:-1}
@@ -119,7 +138,7 @@ else
 fi
 
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
-RUN_NAME=${RUN_NAME:-tulu3_${MAX_SEQ_LEN}_seed_lora_predhid_block${BLOCK_SIZE}_${MODEL_TAG}_dec${N_DECODER_LAYERS}_rank${LORA_RANK}_lr${LR}_bsz${BATCH_SIZE}_${TIMESTAMP}}
+RUN_NAME=${RUN_NAME:-tulu3_${MAX_SEQ_LEN}_seed_lora_predhid${MODE_TAG}_block${BLOCK_SIZE}_${MODEL_TAG}_dec${N_DECODER_LAYERS}_rank${LORA_RANK}_lr${LR}_bsz${BATCH_SIZE}_${TIMESTAMP}}
 RUN_DIR="${OUTPUT_ROOT}/${RUN_NAME}"
 mkdir -p "${RUN_DIR}"
 
@@ -149,8 +168,8 @@ fi
 
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
-# Only the drafter's LoRA parameters are trainable; the target model and the
-# predictor are frozen.
+# Trainable: the drafter's LoRA parameters and, with TRAIN_PREDICTOR=1, the
+# predictor's W1 and W2. The target model is frozen.
 composer -n "${NUM_VISIBLE_DEVICES}" scripts/train.py \
   run_name="${RUN_NAME}" \
   pretrained_model_name_or_path="${MODEL_NAME_OR_PATH}" \
@@ -159,6 +178,7 @@ composer -n "${NUM_VISIBLE_DEVICES}" scripts/train.py \
   max_seq_length="${MAX_SEQ_LEN}" \
   model=seed_pred_hid \
   model.predictor_checkpoint="${RUN_DIR}/predictor.pt" \
+  model.train_predictor="${TRAIN_PREDICTOR_ARG}" \
   model.block_size="${BLOCK_SIZE}" \
   model.num_draft_layers="${N_DECODER_LAYERS}" \
   model.lora_rank="${LORA_RANK}" \

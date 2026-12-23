@@ -3,9 +3,9 @@
 The drafter is a LoRA copy of the target's last ``N = num_draft_layers`` decoder
 layers (of ``L``). Those layers read the output of target layer ``L - N``
 (the "encoder output" H); plain SEED feeds the drafter raw token embeddings
-instead. Here a trained, frozen `HiddenStatePredictor`
-``P(e, h) = W2 SiLU(W1 [e ‖ h])`` (bash_scripts/train_single_hidden_state_predictor.sh)
-turns each drafter input token into an estimate of H, chained along a draft:
+instead. Here a pretrained `HiddenStatePredictor`
+``P(e, h) = W2 SiLU(W1 [RMSNorm(e) ‖ RMSNorm(h)])``
+(bash_scripts/train_hidden_state_predictor.sh) turns each drafter input token into an estimate of H, chained along a draft:
 
     z_0 = P(e(anchor), H[last token whose target states are known]),
     z_k = P(e(k-th input token after the anchor), z_{k-1}),   k = 1, 2, ...
@@ -16,6 +16,11 @@ calls the predictor once. Training (`_block_inputs_embeds`) builds the same
 chain inside every block of ``block_size`` drafter positions: the anchor is
 the block's first token, and H is the encoder output of the token before it,
 taken from the target forward pass that already runs for the KV cache.
+
+The predictor is either frozen, so that only the LoRA weights train, or
+(``train_predictor``) trained together with them: the drafter's next-token loss
+then backpropagates through the chain into W1 and W2. The target, including the
+encoder outputs that start each chain, is frozen in both cases.
 """
 
 import torch
@@ -31,14 +36,18 @@ from src.models.seed import SEED, cache_length
 
 
 class SEEDPredHid(SEED):
-    def __init__(self, predictor_checkpoint: str, **kwargs):
+    def __init__(
+        self, predictor_checkpoint: str, train_predictor: bool = False, **kwargs
+    ):
         """
         Args:
             predictor_checkpoint: Trained hidden-state predictor: a checkpoint of
-                bash_scripts/train_single_hidden_state_predictor.sh
+                bash_scripts/train_hidden_state_predictor.sh
                 (``<run_dir>/checkpoints/best-rank0.pt``) or a file written by
                 `export_hidden_state_predictor`. It must have been trained for
-                the same target model and ``num_draft_layers``. It stays frozen.
+                the same target model and ``num_draft_layers``.
+            train_predictor: Train the predictor together with the LoRA weights,
+                starting from ``predictor_checkpoint``; False keeps it frozen.
             **kwargs: `SEED` arguments.
         """
         super().__init__(**kwargs)
@@ -75,7 +84,7 @@ class SEEDPredHid(SEED):
         self.predictor = load_hidden_state_predictor(predictor_checkpoint)
         if self.predictor.hidden_size != self.target.config.hidden_size:
             raise ValueError("Predictor and target hidden sizes differ.")
-        self.predictor.requires_grad_(False)
+        self.predictor.requires_grad_(train_predictor)
 
         # Encoder outputs H (output of target layer L - N, i.e. the input of the
         # first layer the drafter copies) of the last target forward pass.
@@ -141,7 +150,6 @@ class SEEDPredHid(SEED):
         finally:
             self._encoder_states = None
 
-    @torch.no_grad()
     def _block_inputs_embeds(self, input_ids: torch.LongTensor, start: int) -> torch.Tensor:
         """Drafter input states at positions ``start``, ``start + 1``, ... in
         `_block_logits`: a predictor chain in each block. The block starting at

@@ -6,10 +6,11 @@ encoder. The drafter's inputs (the anchor token and the drafted tokens) are fed
 to it as raw token embeddings, whereas the layers it was copied from read the
 encoder's output. This module predicts that output for an input token x_i:
 
-    z = W2 SiLU(W1 [e ‖ h]),    W1 ∈ R^{d×2d}, W2 ∈ R^{d×d} (no biases),
+    z = W2 SiLU(W1 [RMSNorm(e) ‖ RMSNorm(h)]),    W1 ∈ R^{d×2d}, W2 ∈ R^{d×d},
 
-where e is the target's (frozen) embedding of x_i and h is the encoder's output
-for the last context token, i.e. the last token whose target states are cached.
+(no biases; RMSNorm(x) = x / RMS(x), without parameters), where e is the
+target's (frozen) embedding of x_i and h is the encoder's output for the last
+context token, i.e. the last token whose target states are cached.
 In a block that starts at position s (the anchor), every position s + k shares
 h = encoder output at s - 1.
 
@@ -40,26 +41,43 @@ class HiddenStatePredictorOutput(ModelOutput):
     relative_error: torch.FloatTensor | None = None
 
 
-class HiddenStatePredictor(nn.Module):
-    """``z = W2 SiLU(W1 [e ‖ h])``, where ``W1`` is ``w1.weight`` and ``W2`` is
-    ``w2.weight``.
+def rms_normalize(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """``x / sqrt(mean(x^2) + eps)`` over the last dimension, computed in at least
+    float32 and returned in ``x``'s dtype (Qwen3's RMSNorm without its weight,
+    which would be redundant in front of ``W1``)."""
+    dtype = torch.promote_types(x.dtype, torch.float32)
+    return nn.functional.rms_norm(x.to(dtype), (x.shape[-1],), eps=eps).to(x.dtype)
 
-    ``input_scale`` holds two constants ``(c_e, c_h)``: training uses
-    ``W1 [c_e e ‖ c_h h]``. This is the same function with ``W1`` replaced by
-    ``W1 diag(c_e, ..., c_h, ...)``, which `fold_input_scale` makes explicit;
-    the constants only bring ``e`` and ``h`` to a similar scale for the
-    optimizer (an embedding element is ~0.02, an encoder-output element ~10).
+
+class HiddenStatePredictor(nn.Module):
+    """``z = W2 SiLU(W1 [RMSNorm(e) ‖ RMSNorm(h)])``, where ``W1`` is ``w1.weight``
+    and ``W2`` is ``w2.weight``.
+
+    The normalization brings ``e`` and ``h`` to the same scale for any target and
+    layer (an embedding element is ~0.02, an encoder-output element ~10), and
+    keeps chained predictions, whose ``h`` is the previous output, from growing.
+
+    Predictors trained before the normalization was added multiplied ``e`` and
+    ``h`` by two constants instead. Their checkpoints hold these as
+    ``input_scale``; pass ``constant_scales=True`` to load them.
     """
 
-    def __init__(
-        self, hidden_size: int, embed_scale: float = 1.0, context_scale: float = 1.0
-    ):
+    def __init__(self, hidden_size: int, constant_scales: bool = False):
         super().__init__()
         self.hidden_size = hidden_size
         self.w1 = nn.Linear(2 * hidden_size, hidden_size, bias=False)
         self.w2 = nn.Linear(hidden_size, hidden_size, bias=False)
-        self.register_buffer(
-            "input_scale", torch.tensor([embed_scale, context_scale], dtype=torch.float)
+        self.register_buffer("input_scale", torch.ones(2) if constant_scales else None)
+
+    def _scale_inputs(
+        self, token_embeds: torch.Tensor, context_hidden: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The two inputs of ``W1``."""
+        if self.input_scale is None:
+            return rms_normalize(token_embeds), rms_normalize(context_hidden)
+        return (
+            token_embeds * self.input_scale[0].to(token_embeds.dtype),
+            context_hidden * self.input_scale[1].to(context_hidden.dtype),
         )
 
     def forward(
@@ -72,14 +90,8 @@ class HiddenStatePredictor(nn.Module):
             context_hidden: Encoder output ``h`` of the last context token,
                 broadcastable to ``token_embeds`` (e.g. (batch, 1, d) for a block).
         """
-        context_hidden = context_hidden.expand_as(token_embeds)
-        inputs = torch.cat(
-            [
-                token_embeds * self.input_scale[0].to(token_embeds.dtype),
-                context_hidden * self.input_scale[1].to(context_hidden.dtype),
-            ],
-            dim=-1,
-        )
+        token_embeds, context_hidden = self._scale_inputs(token_embeds, context_hidden)
+        inputs = torch.cat([token_embeds, context_hidden.expand_as(token_embeds)], dim=-1)
         return self.w2(nn.functional.silu(self.w1(inputs)))
 
     def forward_pairs(
@@ -92,8 +104,9 @@ class HiddenStatePredictor(nn.Module):
         """`forward` for pairs (``token_embeds[token_index[j]]``,
         ``context_hidden[context_index[j]]``), shape (num_pairs, d).
 
-        Each position appears in many pairs, so ``W1 [e ‖ h] = W1_e e + W1_h h``
-        is computed once per position (``W1 = [W1_e, W1_h]``) and summed per pair.
+        Each position appears in many pairs, so its (normalized) ``W1_e e`` and
+        ``W1_h h`` are computed once per position (``W1 = [W1_e, W1_h]``) and summed
+        per pair.
 
         Args:
             token_embeds, context_hidden: Shape (num_positions, d).
@@ -101,13 +114,9 @@ class HiddenStatePredictor(nn.Module):
         """
         d = self.hidden_size
         weight = self.w1.weight
-        from_tokens = nn.functional.linear(
-            token_embeds * self.input_scale[0].to(token_embeds.dtype), weight[:, :d]
-        )
-        from_context = nn.functional.linear(
-            context_hidden * self.input_scale[1].to(context_hidden.dtype),
-            weight[:, d:],
-        )
+        token_embeds, context_hidden = self._scale_inputs(token_embeds, context_hidden)
+        from_tokens = nn.functional.linear(token_embeds, weight[:, :d])
+        from_context = nn.functional.linear(context_hidden, weight[:, d:])
         # Sum (and backpropagate the gathers) in at least float32.
         dtype = torch.promote_types(from_tokens.dtype, torch.float32)
         pre_activation = (
@@ -115,24 +124,14 @@ class HiddenStatePredictor(nn.Module):
         )
         return self.w2(nn.functional.silu(pre_activation).to(self.w2.weight.dtype))
 
-    @torch.no_grad()
-    def fold_input_scale(self) -> None:
-        """Fold ``input_scale`` into ``W1`` and set it to 1; the function is
-        unchanged and is then exactly ``W2 SiLU(W1 [e ‖ h])``."""
-        d = self.hidden_size
-        self.w1.weight[:, :d] *= self.input_scale[0]
-        self.w1.weight[:, d:] *= self.input_scale[1]
-        self.input_scale.fill_(1.0)
-
 
 def load_hidden_state_predictor(
-    checkpoint_path: str, fold: bool = True, map_location: str = "cpu"
+    checkpoint_path: str, map_location: str = "cpu"
 ) -> HiddenStatePredictor:
     """The predictor of a checkpoint saved by
-    bash_scripts/train_single_hidden_state_predictor.sh (e.g.
-    ``<run_dir>/checkpoints/best-rank0.pt``) or by `export_hidden_state_predictor`.
-    With ``fold``, the input scales are folded into ``W1``, so it computes
-    exactly ``W2 SiLU(W1 [e ‖ h])``."""
+    bash_scripts/train_hidden_state_predictor.sh (e.g.
+    ``<run_dir>/checkpoints/best-rank0.pt``) or by `export_hidden_state_predictor`,
+    with RMS-normalized inputs or (older checkpoints) constant input scales."""
     checkpoint = torch.load(checkpoint_path, map_location=map_location, weights_only=False)
     if "predictor" in checkpoint:  # exported
         state = checkpoint["predictor"]
@@ -142,10 +141,10 @@ def load_hidden_state_predictor(
         state = {
             k.removeprefix(prefix): v for k, v in state.items() if k.startswith(prefix)
         }
-    predictor = HiddenStatePredictor(state["w2.weight"].shape[0])
+    predictor = HiddenStatePredictor(
+        state["w2.weight"].shape[0], constant_scales="input_scale" in state
+    )
     predictor.load_state_dict(state)
-    if fold:
-        predictor.fold_input_scale()
     return predictor
 
 
@@ -167,9 +166,8 @@ def hidden_state_predictor_config(checkpoint_path: str) -> dict | None:
 
 
 def export_hidden_state_predictor(checkpoint_path: str, output_path: str) -> None:
-    """Save just the predictor of a training checkpoint (input scales folded
-    into ``W1``) and its run's model config, as one small file that
-    `load_hidden_state_predictor` reads."""
+    """Save just the predictor of a training checkpoint and its run's model
+    config, as one small file that `load_hidden_state_predictor` reads."""
     torch.save(
         {
             "predictor": load_hidden_state_predictor(checkpoint_path).state_dict(),
@@ -258,8 +256,6 @@ class HiddenStatePredictorTraining(nn.Module):
         num_draft_layers: int,
         block_size: int,
         smooth_l1_beta: float = 1.0,
-        embed_scale: float | None = None,
-        context_scale: float = 1.0,
         torch_dtype: str | None = "bfloat16",
         train_on_context: bool = False,
         chain: bool = False,
@@ -272,9 +268,6 @@ class HiddenStatePredictorTraining(nn.Module):
             block_size: Drafter positions per block (the anchor and the
                 drafted tokens); offsets 0, ..., block_size - 1 are trained.
             smooth_l1_beta: Beta of the SmoothL1 loss.
-            embed_scale: Constant ``c_e`` that multiplies ``e`` (see
-                `HiddenStatePredictor`); None: 1 / RMS of the embedding matrix.
-            context_scale: Constant ``c_h`` that multiplies ``h``.
             torch_dtype: dtype of the encoder weights.
             train_on_context: Also train on prompt positions.
             chain: Train the chained predictions (see the class docstring).
@@ -291,12 +284,7 @@ class HiddenStatePredictorTraining(nn.Module):
         self.__dict__["encoder"] = load_encoder(
             pretrained_model_name_or_path, num_draft_layers, torch_dtype
         )
-        embeddings = self.encoder.embed_tokens.weight
-        if embed_scale is None:
-            embed_scale = embeddings.float().square().mean().rsqrt().item()
-        self.predictor = HiddenStatePredictor(
-            embeddings.shape[1], embed_scale, context_scale
-        )
+        self.predictor = HiddenStatePredictor(self.encoder.embed_tokens.weight.shape[1])
 
     def forward(
         self,

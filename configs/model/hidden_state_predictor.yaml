@@ -3,8 +3,6 @@ pretrained_model_name_or_path: ${pretrained_model_name_or_path}  # target whose 
 num_draft_layers: 5  # predict the output of target layer L - num_draft_layers
 block_size: 7  # drafter positions per block (anchor + drafted tokens); offsets 0..block_size-1
 smooth_l1_beta: 1.0
-embed_scale: null  # c_e (multiplies e); null = 1 / RMS of the embedding matrix
-context_scale: 0.25  # c_h (multiplies h); both are folded into W1 by fold_input_scale(). Tuned: 0.25 Qwen3-4B, 0.3 Qwen3-8B (N=5); the bash script sets it per model
 torch_dtype: bfloat16
 train_on_context: false
 chain: false  # train chained predictions z_k = P(e_k, z_{k-1}) (SEEDPredHid's drafter inputs)

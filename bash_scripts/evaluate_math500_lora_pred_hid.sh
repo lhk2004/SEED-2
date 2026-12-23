@@ -1,8 +1,9 @@
 #!/bin/bash
 # MATH-500 speculative decoding with a drafter trained by
 # bash_scripts/run_train_seed_tulu3_lora_pred_hid.sh (predicted drafter inputs).
-# As evaluate_math500_lora.sh; the run directory also holds the predictor
-# (predictor.pt), which is loaded with the drafter.
+# As evaluate_math500_lora.sh; the predictor is loaded with the drafter from the
+# checkpoint (if it was trained jointly, these are its trained weights). The run
+# directory's predictor.pt, which training started from, must still be there.
 #
 # Usage:
 #   CUDA_VISIBLE_DEVICES=0 bash bash_scripts/evaluate_math500_lora_pred_hid.sh

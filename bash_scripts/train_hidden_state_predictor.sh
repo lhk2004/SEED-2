@@ -1,5 +1,5 @@
 #!/bin/bash
-# Train the hidden-state predictor z = W2 SiLU(W1 [e || h]) of
+# Train the hidden-state predictor z = W2 SiLU(W1 [RMSNorm(e) || RMSNorm(h)]) of
 # src/models/hidden_state_predictor.py on the self-distilled Tulu3 data.
 #
 # For each input token x_i of the drafter, z predicts the output of target layer
@@ -55,30 +55,12 @@ CHAIN=${CHAIN:-1}  # 1: train chained predictions (best for AR drafting). 0: tra
 INIT_CKPT=${INIT_CKPT:-}  # optional predictor checkpoint to start from (weights only)
 BLOCK_SIZE=${BLOCK_SIZE:-16}
 
-# Hyperparameters from the sweeps in /home/hankun/hsp_experiments (REPORT.md).
-# c_h multiplies the context state h during training (c_e = 1 / RMS(embeddings)
-# multiplies e); both fold into W1 afterwards (see the module). Tuned at
-# N_DECODER_LAYERS=5: 0.25 for Qwen3-4B and 0.3 for Qwen3-8B, i.e. about 1.4 and
-# 2.7 divided by the per-element RMS of the layer L - N_DECODER_LAYERS outputs
-# (5.5 and 9.1). The N=2 values use 2 / RMS (RMS 9.0 and 14.8) and are not tuned.
-if [[ -z "${CONTEXT_SCALE:-}" ]]; then
-  case "${MODEL_TAG}/${N_DECODER_LAYERS}" in
-    4b/5) CONTEXT_SCALE=0.25 ;;
-    8b/5) CONTEXT_SCALE=0.3 ;;
-    4b/2) CONTEXT_SCALE=0.22 ;;
-    8b/2) CONTEXT_SCALE=0.14 ;;
-    *)
-      echo "Set CONTEXT_SCALE (about 2 / per-element RMS of the target's layer L - N_DECODER_LAYERS outputs)." >&2
-      exit 1
-      ;;
-  esac
-fi
 SMOOTH_L1_BETA=${SMOOTH_L1_BETA:-1.0}
-LR=${LR:-2e-3}  # best for both Qwen3-4B and Qwen3-8B at batch 16 (scale it with BATCH_SIZE)
+LR=${LR:-2e-3}  # best at batch 16 (scale it with BATCH_SIZE) in sweeps with constant input scales, before RMSNorm
 WARMUP_DURATION=${WARMUP_DURATION:-0.01dur}
 ALPHA_F=${ALPHA_F:-0.0}  # cosine decay to ALPHA_F * LR
 WEIGHT_DECAY=${WEIGHT_DECAY:-1e-5}
-MAX_DURATION=${MAX_DURATION:-8192ba}  # optimizer steps: 8192 x 16 = 131k sequences (~15% of the data)
+MAX_DURATION=${MAX_DURATION:-16384ba}  # optimizer steps: 8192 x 16 = 131k sequences (~15% of the data)
 BATCH_SIZE=${BATCH_SIZE:-16}  # sequences per optimizer step (all GPUs)
 MICRO_BATCH_SIZE=${MICRO_BATCH_SIZE:-1}  # 1 = no padding (fastest; padding is trimmed per micro-batch)
 NUM_WORKERS=${NUM_WORKERS:-0}
@@ -148,7 +130,7 @@ if [[ -n "${INIT_CKPT}" ]]; then
   # Used only when the run has no checkpoint of its own yet (autoresume wins).
   INIT_ARGS=(composer.trainer.load_path="${INIT_CKPT}" composer.trainer.load_weights_only=true)
 fi
-RUN_NAME=${RUN_NAME:-tulu3_${MAX_SEQ_LEN}_hidden_state_predictor${MODE_TAG}_block${BLOCK_SIZE}_${MODEL_TAG}_dec${N_DECODER_LAYERS}_ch${CONTEXT_SCALE}_lr${LR}_bsz${BATCH_SIZE}_${TIMESTAMP}}
+RUN_NAME=${RUN_NAME:-tulu3_${MAX_SEQ_LEN}_hidden_state_predictor${MODE_TAG}_block${BLOCK_SIZE}_${MODEL_TAG}_dec${N_DECODER_LAYERS}_rmsnorm_lr${LR}_bsz${BATCH_SIZE}_${TIMESTAMP}}
 RUN_DIR="${OUTPUT_ROOT}/${RUN_NAME}"
 mkdir -p "${RUN_DIR}"
 if [[ -n "${INIT_CKPT}" ]]; then
@@ -168,7 +150,6 @@ composer -n "${NUM_VISIBLE_DEVICES}" scripts/train.py \
   model=hidden_state_predictor \
   model.num_draft_layers="${N_DECODER_LAYERS}" \
   model.block_size="${BLOCK_SIZE}" \
-  model.context_scale="${CONTEXT_SCALE}" \
   model.smooth_l1_beta="${SMOOTH_L1_BETA}" \
   model.chain="${CHAIN_ARG}" \
   model.train_on_context=false \
