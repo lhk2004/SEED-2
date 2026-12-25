@@ -48,8 +48,8 @@ PREDICTOR_CKPT=${PREDICTOR_CKPT:-}  # required for a new run: a DIFFUSION=1 pred
 TRAIN_PREDICTOR=${TRAIN_PREDICTOR:-1}  # 1: train the predictor with the LoRA weights. 0: keep it frozen
 BLOCK_SIZE=${BLOCK_SIZE:-16}  # positions per block (drafts BLOCK_SIZE tokens); at most the predictor's
 N_DECODER_LAYERS=${N_DECODER_LAYERS:-2}  # must equal the predictor's
-LORA_RANK=${LORA_RANK:-256}
-LORA_ALPHA=${LORA_ALPHA:-512}
+LORA_RANK=${LORA_RANK:-512}
+LORA_ALPHA=${LORA_ALPHA:-1024}
 LORA_DROPOUT=${LORA_DROPOUT:-0.0}
 LR=${LR:-2e-4}
 WARMUP_DURATION=${WARMUP_DURATION:-0.01dur}
