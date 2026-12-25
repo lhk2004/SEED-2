@@ -76,12 +76,8 @@ class SEEDPredHid(SEED):
                     f"The predictor was trained for target "
                     f"{config['pretrained_model_name_or_path']}, not {name}."
                 )
-            if not config.get("chain", False):
-                print(
-                    "WARNING: the hidden-state predictor was not trained in chain "
-                    "mode; its chained predictions diverge after a few draft steps."
-                )
         self.predictor = load_hidden_state_predictor(predictor_checkpoint)
+        self._check_predictor_mode(config)
         if self.predictor.hidden_size != self.target.config.hidden_size:
             raise ValueError("Predictor and target hidden sizes differ.")
         self.predictor.requires_grad_(train_predictor)
@@ -99,6 +95,20 @@ class SEEDPredHid(SEED):
         # (position, z) of the last drafter input state computed at inference.
         self._draft_chain = None
 
+    def _check_predictor_mode(self, config: dict | None) -> None:
+        """Check that ``self.predictor`` was trained for the way `_draft_states`
+        uses it. ``config``: its training run's model config, if known."""
+        if self.predictor.num_offsets:
+            raise ValueError(
+                "The predictor was trained for diffusion drafting (DIFFUSION=1); "
+                "SEEDPredHid needs one trained in chain mode (CHAIN=1)."
+            )
+        if config is not None and not config.get("chain", False):
+            print(
+                "WARNING: the hidden-state predictor was not trained in chain "
+                "mode; its chained predictions diverge after a few draft steps."
+            )
+
     def _save_encoder_states(self, module, args, output) -> None:
         self._encoder_states = output[0] if isinstance(output, tuple) else output
 
@@ -109,9 +119,11 @@ class SEEDPredHid(SEED):
             token_embeds.dtype
         )
 
-    def _chain(self, token_embeds: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
-        """Predicted states of consecutive tokens: ``z_0 = P(e_0, context)``,
-        ``z_k = P(e_k, z_{k-1})``.
+    def _draft_states(
+        self, token_embeds: torch.Tensor, context: torch.Tensor
+    ) -> torch.Tensor:
+        """Predicted states of consecutive drafter input tokens, chained:
+        ``z_0 = P(e_0, context)``, ``z_k = P(e_k, z_{k-1})``.
 
         Args:
             token_embeds: Shape (..., n, d).
@@ -132,19 +144,7 @@ class SEEDPredHid(SEED):
         attention_mask: torch.LongTensor | None = None,
         context_mask: torch.LongTensor | None = None,
     ) -> LMOutput:
-        """`SEED.forward`, on the inputs without their trailing padding (the
-        examples are right-padded to ``max_seq_length``). The loss and accepted
-        tokens are the same, just faster to compute; the logits cover the
-        unpadded length only."""
-        if attention_mask is not None:
-            positions = torch.arange(
-                1, attention_mask.shape[1] + 1, device=attention_mask.device
-            )
-            length = max(int((attention_mask.bool() * positions).amax()), 1)
-            input_ids = input_ids[:, :length]
-            attention_mask = attention_mask[:, :length]
-            if context_mask is not None:
-                context_mask = context_mask[:, :length]
+        """`SEED.forward`, then drop the saved encoder outputs."""
         try:
             return super().forward(input_ids, attention_mask, context_mask)
         finally:
@@ -165,7 +165,7 @@ class SEEDPredHid(SEED):
         )
         context = self._encoder_states[:, (block_starts - 1).clamp_min(0)]
         context = torch.where(block_starts[None, :, None] > 0, context, 0.0)
-        states = self._chain(embeds, context)
+        states = self._draft_states(embeds, context)
         return states.view(batch_size, -1, hidden_size)[:, :length]
 
     def _target_forward(
@@ -211,6 +211,6 @@ class SEEDPredHid(SEED):
             chain_position, context = self._draft_chain
             if chain_position != position - 1:
                 raise RuntimeError("Drafter inputs must follow the previous draft step.")
-        states = self._chain(embeds, context)
+        states = self._draft_states(embeds, context)
         self._draft_chain = (position + input_ids.shape[1] - 1, states[:, -1])
         return states

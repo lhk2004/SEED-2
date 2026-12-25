@@ -220,7 +220,10 @@ class SEED(nn.Module):
     ) -> LMOutput:
         """Next-token loss of the drafter, given the target's KV cache. In
         evaluation mode, also the draft tokens the target accepts
-        (`_greedy_rounds`)."""
+        (`_greedy_rounds`).
+
+        Trailing padding (examples are padded to ``max_seq_length``) is cut off
+        first, which only saves time; the logits cover the remaining positions."""
         if attention_mask is None:
             attention_mask = torch.ones_like(input_ids)
         if context_mask is None:
@@ -228,7 +231,14 @@ class SEED(nn.Module):
         if torch.is_floating_point(attention_mask):
             attention_mask = attention_mask.to(torch.int)
             context_mask = context_mask.to(torch.int)
-        seq_len = input_ids.shape[1]
+        positions = torch.arange(1, input_ids.shape[1] + 1, device=input_ids.device)
+        num_tokens = int((attention_mask.bool() * positions).amax())
+        # Keep block_size padding tokens: SEEDDiffusion's drafter fills the block
+        # of the last token with [MASK]s, in training and in `_greedy_rounds`.
+        seq_len = min(num_tokens + self.block_size, input_ids.shape[1])
+        input_ids = input_ids[:, :seq_len]
+        attention_mask = attention_mask[:, :seq_len]
+        context_mask = context_mask[:, :seq_len]
         position_ids = torch.arange(seq_len).to(input_ids.device)[None, :]
 
         # The target sees the plain causal mask (as at inference time).

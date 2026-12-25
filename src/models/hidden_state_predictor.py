@@ -14,6 +14,13 @@ context token, i.e. the last token whose target states are cached.
 In a block that starts at position s (the anchor), every position s + k shares
 h = encoder output at s - 1.
 
+A diffusion drafter (`SEEDDiffusion`) needs the states of a whole block before any
+of its tokens is drafted, so only the anchor's embedding is known. Its predictor
+(``diffusion`` mode) reads the anchor at every offset k and tells the offsets apart
+by a learned vector p_k:
+
+    z_k = W2 SiLU(W1 [RMSNorm(e(anchor)) ‖ RMSNorm(h)] + p_k),   k < block_size.
+
 Training (`HiddenStatePredictorTraining`) is online: each batch runs through the
 frozen encoder, and the predictor regresses the encoder's own outputs with a
 SmoothL1 loss. Nothing is collected beforehand.
@@ -60,14 +67,24 @@ class HiddenStatePredictor(nn.Module):
     Predictors trained before the normalization was added multiplied ``e`` and
     ``h`` by two constants instead. Their checkpoints hold these as
     ``input_scale``; pass ``constant_scales=True`` to load them.
+
+    With ``num_offsets > 0`` (for diffusion drafting) the predictor also has a
+    vector ``p_k`` (``offset_embeds[k]``, initially zero) per block offset, added
+    to ``W1``'s output, and every call must give the ``offsets``.
     """
 
-    def __init__(self, hidden_size: int, constant_scales: bool = False):
+    def __init__(
+        self, hidden_size: int, constant_scales: bool = False, num_offsets: int = 0
+    ):
         super().__init__()
         self.hidden_size = hidden_size
         self.w1 = nn.Linear(2 * hidden_size, hidden_size, bias=False)
         self.w2 = nn.Linear(hidden_size, hidden_size, bias=False)
         self.register_buffer("input_scale", torch.ones(2) if constant_scales else None)
+        self.num_offsets = num_offsets
+        self.offset_embeds = (
+            nn.Parameter(torch.zeros(num_offsets, hidden_size)) if num_offsets else None
+        )
 
     def _scale_inputs(
         self, token_embeds: torch.Tensor, context_hidden: torch.Tensor
@@ -80,8 +97,21 @@ class HiddenStatePredictor(nn.Module):
             context_hidden * self.input_scale[1].to(context_hidden.dtype),
         )
 
+    def _add_offsets(
+        self, pre_activation: torch.Tensor, offsets: torch.LongTensor | None
+    ) -> torch.Tensor:
+        """``W1``'s output plus ``p_k`` for each offset k, if the predictor has them."""
+        if (offsets is None) != (self.offset_embeds is None):
+            raise ValueError("Give offsets exactly if the predictor has num_offsets.")
+        if offsets is None:
+            return pre_activation
+        return pre_activation + self.offset_embeds[offsets]
+
     def forward(
-        self, token_embeds: torch.Tensor, context_hidden: torch.Tensor
+        self,
+        token_embeds: torch.Tensor,
+        context_hidden: torch.Tensor,
+        offsets: torch.LongTensor | None = None,
     ) -> torch.Tensor:
         """Predicted encoder outputs, shape (..., d).
 
@@ -89,10 +119,14 @@ class HiddenStatePredictor(nn.Module):
             token_embeds: Embeddings ``e`` of the input tokens, shape (..., d).
             context_hidden: Encoder output ``h`` of the last context token,
                 broadcastable to ``token_embeds`` (e.g. (batch, 1, d) for a block).
+            offsets: Block offsets k (predictors with ``num_offsets`` only),
+                broadcastable to ``token_embeds.shape[:-1]``. Inputs of shape
+                (..., 1, d) and offsets of shape (n,) give the states of n
+                offsets, shape (..., n, d), with one ``W1`` product.
         """
         token_embeds, context_hidden = self._scale_inputs(token_embeds, context_hidden)
         inputs = torch.cat([token_embeds, context_hidden.expand_as(token_embeds)], dim=-1)
-        return self.w2(nn.functional.silu(self.w1(inputs)))
+        return self.w2(nn.functional.silu(self._add_offsets(self.w1(inputs), offsets)))
 
     def forward_pairs(
         self,
@@ -100,6 +134,7 @@ class HiddenStatePredictor(nn.Module):
         context_hidden: torch.Tensor,
         token_index: torch.LongTensor,
         context_index: torch.LongTensor,
+        offsets: torch.LongTensor | None = None,
     ) -> torch.Tensor:
         """`forward` for pairs (``token_embeds[token_index[j]]``,
         ``context_hidden[context_index[j]]``), shape (num_pairs, d).
@@ -111,6 +146,7 @@ class HiddenStatePredictor(nn.Module):
         Args:
             token_embeds, context_hidden: Shape (num_positions, d).
             token_index, context_index: Shape (num_pairs,).
+            offsets: Shape (num_pairs,), for predictors with ``num_offsets`` only.
         """
         d = self.hidden_size
         weight = self.w1.weight
@@ -122,6 +158,7 @@ class HiddenStatePredictor(nn.Module):
         pre_activation = (
             from_tokens.to(dtype)[token_index] + from_context.to(dtype)[context_index]
         )
+        pre_activation = self._add_offsets(pre_activation, offsets)
         return self.w2(nn.functional.silu(pre_activation).to(self.w2.weight.dtype))
 
 
@@ -142,7 +179,9 @@ def load_hidden_state_predictor(
             k.removeprefix(prefix): v for k, v in state.items() if k.startswith(prefix)
         }
     predictor = HiddenStatePredictor(
-        state["w2.weight"].shape[0], constant_scales="input_scale" in state
+        state["w2.weight"].shape[0],
+        constant_scales="input_scale" in state,
+        num_offsets=len(state["offset_embeds"]) if "offset_embeds" in state else 0,
     )
     predictor.load_state_dict(state)
     return predictor
@@ -245,6 +284,10 @@ class HiddenStatePredictorTraining(nn.Module):
     z_0 = P(e_s, H[s - 1]), z_k = P(e_{s+k}, z_{k-1}); every z_k regresses
     H[s + k], and the loss backpropagates through the whole chain.
 
+    With ``diffusion``, the predictor sees the anchor's embedding e_s instead of
+    that of x_i, plus the offset: z_k = P(e_s, H[s - 1], k) regresses H[s + k], as in
+    `SEEDDiffusionPredHid`'s drafter inputs, where x_i is not drafted yet for k > 0.
+
     The encoder is kept out of the module tree: it is never trained, never
     saved in checkpoints (which hold only the predictor), and is moved to the
     inputs' device on first use.
@@ -259,6 +302,7 @@ class HiddenStatePredictorTraining(nn.Module):
         torch_dtype: str | None = "bfloat16",
         train_on_context: bool = False,
         chain: bool = False,
+        diffusion: bool = False,
     ):
         """
         Args:
@@ -271,8 +315,12 @@ class HiddenStatePredictorTraining(nn.Module):
             torch_dtype: dtype of the encoder weights.
             train_on_context: Also train on prompt positions.
             chain: Train the chained predictions (see the class docstring).
+            diffusion: Train a predictor for diffusion drafting (see the class
+                docstring); excludes ``chain``.
         """
         super().__init__()
+        if chain and diffusion:
+            raise ValueError("chain and diffusion are different modes; set only one.")
         if block_size < 1 or not smooth_l1_beta > 0:
             raise ValueError("block_size and smooth_l1_beta must be positive.")
         self.num_draft_layers = num_draft_layers
@@ -280,11 +328,15 @@ class HiddenStatePredictorTraining(nn.Module):
         self.smooth_l1_beta = smooth_l1_beta
         self.train_on_context = train_on_context
         self.chain = chain
+        self.diffusion = diffusion
         # Not a submodule (see the class docstring).
         self.__dict__["encoder"] = load_encoder(
             pretrained_model_name_or_path, num_draft_layers, torch_dtype
         )
-        self.predictor = HiddenStatePredictor(self.encoder.embed_tokens.weight.shape[1])
+        self.predictor = HiddenStatePredictor(
+            self.encoder.embed_tokens.weight.shape[1],
+            num_offsets=block_size if diffusion else 0,
+        )
 
     def forward(
         self,
@@ -329,12 +381,13 @@ class HiddenStatePredictorTraining(nn.Module):
         seq_len = input_ids.shape[1]
         flat_hidden = hidden.reshape(-1, hidden.shape[-1])
         token_index = rows * seq_len + positions
-        context_index = token_index - offsets - 1
+        anchor_index = token_index - offsets
         prediction = self.predictor.forward_pairs(
             embeds.reshape(-1, embeds.shape[-1]),
             flat_hidden,
-            token_index,
-            context_index,
+            token_index=anchor_index if self.diffusion else token_index,
+            context_index=anchor_index - 1,
+            offsets=offsets if self.diffusion else None,
         ).float()
         truth = flat_hidden[token_index].float()
         loss = nn.functional.smooth_l1_loss(prediction, truth, beta=self.smooth_l1_beta)

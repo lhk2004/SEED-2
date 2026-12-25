@@ -28,6 +28,9 @@ MICRO_BATCH_SIZE=${MICRO_BATCH_SIZE:-1}
 NUM_WORKERS=${NUM_WORKERS:-0}
 SAVE_INTERVAL=${SAVE_INTERVAL:-1000ba}
 EVAL_INTERVAL=${EVAL_INTERVAL:-1000ba}
+# Sequences per evaluation: the first EVAL_SEQS of the eval split, or -1 for
+# all 8,946.
+EVAL_SEQS=${EVAL_SEQS:-512}
 
 if [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]]; then
   NUM_VISIBLE_DEVICES=${NUM_VISIBLE_DEVICES:-1}
@@ -42,6 +45,14 @@ fi
 if (( MAX_SEQ_LEN % BLOCK_SIZE != 0 )); then
   echo "MAX_SEQ_LEN must be divisible by BLOCK_SIZE." >&2
   exit 1
+fi
+if (( EVAL_SEQS == -1 )); then
+  EVAL_BATCHES=-1
+elif (( EVAL_SEQS < NUM_VISIBLE_DEVICES || EVAL_SEQS % NUM_VISIBLE_DEVICES != 0 )); then
+  echo "EVAL_SEQS must be -1 or divisible by NUM_VISIBLE_DEVICES." >&2
+  exit 1
+else
+  EVAL_BATCHES=$(( EVAL_SEQS / NUM_VISIBLE_DEVICES ))
 fi
 
 if [[ ! -d "${DISTILL_DATA_ROOT}/train_preprocessed" || ! -d "${DISTILL_DATA_ROOT}/eval_preprocessed" ]]; then
@@ -112,6 +123,7 @@ composer -n "${NUM_VISIBLE_DEVICES}" scripts/train.py \
   composer.trainer.precision=amp_bf16 \
   composer.trainer.max_duration="${MAX_DURATION}" \
   composer.trainer.eval_interval="${EVAL_INTERVAL}" \
+  composer.trainer.eval_subset_num_batches="${EVAL_BATCHES}" \
   composer.trainer.save_interval="${SAVE_INTERVAL}" \
   composer.trainer.save_num_checkpoints_to_keep=1 \
   composer.lr_scheduler.t_warmup="${WARMUP_DURATION}" \

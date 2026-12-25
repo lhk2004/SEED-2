@@ -6,3 +6,4 @@ smooth_l1_beta: 1.0
 torch_dtype: bfloat16
 train_on_context: false
 chain: false  # train chained predictions z_k = P(e_k, z_{k-1}) (SEEDPredHid's drafter inputs)
+diffusion: false  # train z_k = P(e_anchor, h, k) for all offsets k at once (SEEDDiffusionPredHid's drafter inputs)

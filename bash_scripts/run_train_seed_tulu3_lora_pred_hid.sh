@@ -61,7 +61,7 @@ NUM_WORKERS=${NUM_WORKERS:-0}
 SAVE_INTERVAL=${SAVE_INTERVAL:-1000ba}
 EVAL_INTERVAL=${EVAL_INTERVAL:-1000ba}
 # Sequences per evaluation: the first EVAL_SEQS of the eval split, or -1 for
-# all 8,946 (as run_train_seed_tulu3_lora.sh; ~2 h per evaluation on one L40S).
+# all 8,946.
 EVAL_SEQS=${EVAL_SEQS:-512}
 
 case "${TRAIN_PREDICTOR}" in

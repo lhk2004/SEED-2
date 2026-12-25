@@ -7,20 +7,20 @@ source setup_env.sh
 set -u
 
 PYTHON=${PYTHON:-python}
-MODEL_NAME_OR_PATH=${MODEL_NAME_OR_PATH:-Qwen/Qwen3-8B}
+MODEL_NAME_OR_PATH=${MODEL_NAME_OR_PATH:-Qwen/Qwen3-4B}
 MAX_SEQ_LEN=${MAX_SEQ_LEN:-4096}
-DISTILL_DATA_ROOT=${DISTILL_DATA_ROOT:-/data/shared_data/hankun/datasets/tulu3_qwen3_8b_selfdistill_maxlen${MAX_SEQ_LEN}}
-DISTILL_FILE_STEM=${DISTILL_FILE_STEM:-tulu3_qwen3_8b}
+DISTILL_DATA_ROOT=${DISTILL_DATA_ROOT:-/data/shared_data/hankun/datasets/tulu3_qwen3_4b_selfdistill_maxlen${MAX_SEQ_LEN}}
+DISTILL_FILE_STEM=${DISTILL_FILE_STEM:-tulu3_qwen3_4b}
 DISTILL_RAW_FILE=${DISTILL_RAW_FILE:-${DISTILL_DATA_ROOT}/${DISTILL_FILE_STEM}.jsonl}
-DISTILL_TOKENIZER_NAME_OR_PATH=${DISTILL_TOKENIZER_NAME_OR_PATH:-Qwen/Qwen3-8B}
+DISTILL_TOKENIZER_NAME_OR_PATH=${DISTILL_TOKENIZER_NAME_OR_PATH:-Qwen/Qwen3-4B}
 OUTPUT_ROOT=${OUTPUT_ROOT:-/data/shared_data/hankun/outputs}
-BLOCK_SIZE=${BLOCK_SIZE:-7}  # tokens per block: the last verified token + BLOCK_SIZE - 1 [MASK]s
+BLOCK_SIZE=${BLOCK_SIZE:-16}  # tokens per block: the last verified token + BLOCK_SIZE - 1 [MASK]s
 MASK_TOKEN_ID=${MASK_TOKEN_ID:-151669}  # [MASK] embedding row (DFlash's; unused by Qwen3's tokenizer)
-N_DECODER_LAYERS=${N_DECODER_LAYERS:-5}
+N_DECODER_LAYERS=${N_DECODER_LAYERS:-2}
 LORA_RANK=${LORA_RANK:-256}
 LORA_ALPHA=${LORA_ALPHA:-512}
 LORA_DROPOUT=${LORA_DROPOUT:-0.0}
-LR=${LR:-1e-4}
+LR=${LR:-2e-4}
 WARMUP_DURATION=${WARMUP_DURATION:-0.01dur}
 ALPHA_F=${ALPHA_F:-0.5}
 MAX_DURATION=${MAX_DURATION:-3ep}
@@ -29,6 +29,9 @@ MICRO_BATCH_SIZE=${MICRO_BATCH_SIZE:-1}
 NUM_WORKERS=${NUM_WORKERS:-0}
 SAVE_INTERVAL=${SAVE_INTERVAL:-1000ba}
 EVAL_INTERVAL=${EVAL_INTERVAL:-1000ba}
+# Sequences per evaluation: the first EVAL_SEQS of the eval split, or -1 for
+# all 8,946.
+EVAL_SEQS=${EVAL_SEQS:-512}
 # DFlash loss decay: draft token k of a block gets weight exp(-(k-1)/gamma) (null = uniform).
 # DFlash (App. A.1) uses gamma 7/5/4 for its blocks of 16/10/8, which draft 15/9/7 tokens;
 # a block here drafts BLOCK_SIZE tokens, so either reading of "block size" gives the same gamma.
@@ -53,6 +56,14 @@ fi
 if (( BATCH_SIZE < NUM_VISIBLE_DEVICES * MICRO_BATCH_SIZE || BATCH_SIZE % (NUM_VISIBLE_DEVICES * MICRO_BATCH_SIZE) != 0 )); then
   echo "BATCH_SIZE must be divisible by NUM_VISIBLE_DEVICES * MICRO_BATCH_SIZE." >&2
   exit 1
+fi
+if (( EVAL_SEQS == -1 )); then
+  EVAL_BATCHES=-1
+elif (( EVAL_SEQS < NUM_VISIBLE_DEVICES || EVAL_SEQS % NUM_VISIBLE_DEVICES != 0 )); then
+  echo "EVAL_SEQS must be -1 or divisible by NUM_VISIBLE_DEVICES." >&2
+  exit 1
+else
+  EVAL_BATCHES=$(( EVAL_SEQS / NUM_VISIBLE_DEVICES ))
 fi
 
 if [[ ! -d "${DISTILL_DATA_ROOT}/train_preprocessed" || ! -d "${DISTILL_DATA_ROOT}/eval_preprocessed" ]]; then
@@ -126,6 +137,7 @@ composer -n "${NUM_VISIBLE_DEVICES}" scripts/train.py \
   composer.trainer.precision=amp_bf16 \
   composer.trainer.max_duration="${MAX_DURATION}" \
   composer.trainer.eval_interval="${EVAL_INTERVAL}" \
+  composer.trainer.eval_subset_num_batches="${EVAL_BATCHES}" \
   composer.trainer.save_interval="${SAVE_INTERVAL}" \
   composer.trainer.save_num_checkpoints_to_keep=1 \
   composer.lr_scheduler.t_warmup="${WARMUP_DURATION}" \

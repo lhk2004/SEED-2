@@ -25,6 +25,18 @@
 # through it). Fine-tune a CHAIN=0 predictor this way with INIT_CKPT, e.g.
 #   CHAIN=1 INIT_CKPT=<run_dir>/checkpoints/best-rank0.pt MAX_DURATION=2048ba \
 #     CUDA_VISIBLE_DEVICES=2 bash bash_scripts/train_single_hidden_state_predictor.sh
+#
+# Diffusion mode (DIFFUSION=1), for the drafter of
+# run_train_seed_tulu3_lora_diffusion_pred_hid.sh: that drafter fills a whole block
+# in one pass, so the predictor must give all BLOCK_SIZE states before any token
+# after the first (the anchor) is known. CHAIN=0 is not enough: it reads the true
+# token x_{s+k} at offset k, which is unknown while drafting, and for [MASK]s in its
+# place it would return the same state at every offset. DIFFUSION=1 instead trains
+#   z_k = W2 SiLU(W1 [RMSNorm(e(x_s)) || RMSNorm(h)] + p_k),  k = 0, ..., BLOCK_SIZE - 1,
+# with a learned vector p_k per offset, on the same targets. Its loss is not
+# comparable with that of CHAIN=0/1, which see the true tokens. It implies CHAIN=0,
+# and INIT_CKPT must be another DIFFUSION=1 predictor with the same BLOCK_SIZE.
+#   DIFFUSION=1 CUDA_VISIBLE_DEVICES=0,1,2,3 bash bash_scripts/train_hidden_state_predictor.sh
 set -eo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -51,7 +63,8 @@ DISTILL_RAW_FILE=${DISTILL_RAW_FILE:-${DISTILL_DATA_ROOT}/${DISTILL_FILE_STEM}.j
 DISTILL_TOKENIZER_NAME_OR_PATH=${DISTILL_TOKENIZER_NAME_OR_PATH:-${MODEL_NAME_OR_PATH}}
 OUTPUT_ROOT=${OUTPUT_ROOT:-/data/shared_data/hankun/outputs}
 N_DECODER_LAYERS=${N_DECODER_LAYERS:-2}  # ground truth: output of target layer L - N_DECODER_LAYERS
-CHAIN=${CHAIN:-1}  # 1: train chained predictions (best for AR drafting). 0: train all predictions based on the last context token's target hidden state
+DIFFUSION=${DIFFUSION:-0}  # 1: train a predictor for diffusion drafting (all states of a block from its first token)
+CHAIN=${CHAIN:-$(( DIFFUSION == 1 ? 0 : 1 ))}  # 1: train chained predictions (best for AR drafting). 0: train all predictions based on the last context token's target hidden state
 INIT_CKPT=${INIT_CKPT:-}  # optional predictor checkpoint to start from (weights only)
 BLOCK_SIZE=${BLOCK_SIZE:-16}
 
@@ -67,6 +80,11 @@ NUM_WORKERS=${NUM_WORKERS:-0}
 EVAL_INTERVAL=${EVAL_INTERVAL:-512ba}
 SAVE_INTERVAL=${SAVE_INTERVAL:-512ba}
 EVAL_SEQS=${EVAL_SEQS:-512}  # first EVAL_SEQS sequences of the eval split
+
+if [[ "${DIFFUSION}" == 1 && "${CHAIN}" == 1 ]]; then
+  echo "DIFFUSION=1 and CHAIN=1 are different modes; set only one." >&2
+  exit 1
+fi
 
 if [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]]; then
   NUM_VISIBLE_DEVICES=${NUM_VISIBLE_DEVICES:-1}
@@ -120,6 +138,11 @@ if [[ "${CHAIN}" == 1 ]]; then
   MODE_TAG="_chain"
   CHAIN_ARG=true
 fi
+DIFFUSION_ARG=false
+if [[ "${DIFFUSION}" == 1 ]]; then
+  MODE_TAG="_diffusion"
+  DIFFUSION_ARG=true
+fi
 INIT_ARGS=()
 if [[ -n "${INIT_CKPT}" ]]; then
   if [[ ! -f "${INIT_CKPT}" ]]; then
@@ -152,6 +175,7 @@ composer -n "${NUM_VISIBLE_DEVICES}" scripts/train.py \
   model.block_size="${BLOCK_SIZE}" \
   model.smooth_l1_beta="${SMOOTH_L1_BETA}" \
   model.chain="${CHAIN_ARG}" \
+  model.diffusion="${DIFFUSION_ARG}" \
   model.train_on_context=false \
   training.global_batch_size="${BATCH_SIZE}" \
   training.grad_accum="$(( BATCH_SIZE / NUM_VISIBLE_DEVICES / MICRO_BATCH_SIZE ))" \
