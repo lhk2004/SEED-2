@@ -11,15 +11,21 @@ encoder's output. This module predicts that output for an input token x_i:
 (no biases; RMSNorm(x) = x / RMS(x), without parameters), where e is the
 target's (frozen) embedding of x_i and h is the encoder's output for the last
 context token, i.e. the last token whose target states are cached.
-In a block that starts at position s (the anchor), every position s + k shares
-h = encoder output at s - 1.
 
-A diffusion drafter (`SEEDDiffusion`) needs the states of a whole block before any
-of its tokens is drafted, so only the anchor's embedding is known. Its predictor
-(``diffusion`` mode) reads the anchor at every offset k and tells the offsets apart
-by a learned vector p_k:
+How it is applied to a block of drafter positions s, ..., s + block_size - 1 (s is
+the anchor, the last verified token; H is the encoder's output) depends on how the
+drafter fills the block. ``choice`` names the drafter:
 
-    z_k = W2 SiLU(W1 [RMSNorm(e(anchor)) ‖ RMSNorm(h)] + p_k),   k < block_size.
+- ``"chain"``, for one token per drafter pass (`SEEDPredHid`): every input token is
+  known when its state is needed, and the previous prediction serves as h:
+  z_0 = P(e(x_s), H[s - 1]), z_k = P(e(x_{s+k}), z_{k-1}).
+- ``"diffusion"`` and ``"jacobi"``, for a whole block in one drafter pass
+  (`SEEDDiffusionPredHid`, `SEEDJacobiPredHid`): the states are needed before any
+  token after the anchor is drafted, so all of them are predicted from the anchor,
+  and a learned vector p_k tells the offsets apart:
+  z_k = W2 SiLU(W1 [RMSNorm(e(x_s)) ‖ RMSNorm(H[s - 1])] + p_k).
+  The two are the same predictor, trained in the same way: the drafters differ only
+  in their attention within a block (bidirectional or causal).
 
 Training (`HiddenStatePredictorTraining`) is online: each batch runs through the
 frozen encoder, and the predictor regresses the encoder's own outputs with a
@@ -36,6 +42,9 @@ from transformers import AutoConfig, AutoModel
 from transformers.modeling_outputs import ModelOutput
 
 from src.models.common import loss_mask
+
+# How the drafter a predictor is trained for fills a block (see above).
+PREDICTOR_CHOICES = ("chain", "diffusion", "jacobi")
 
 
 @dataclass
@@ -68,9 +77,9 @@ class HiddenStatePredictor(nn.Module):
     ``h`` by two constants instead. Their checkpoints hold these as
     ``input_scale``; pass ``constant_scales=True`` to load them.
 
-    With ``num_offsets > 0`` (for diffusion drafting) the predictor also has a
-    vector ``p_k`` (``offset_embeds[k]``, initially zero) per block offset, added
-    to ``W1``'s output, and every call must give the ``offsets``.
+    With ``num_offsets > 0`` (``choice`` "diffusion" or "jacobi") the predictor also
+    has a vector ``p_k`` (``offset_embeds[k]``, initially zero) per block offset,
+    added to ``W1``'s output, and every call must give the ``offsets``.
     """
 
     def __init__(
@@ -189,19 +198,29 @@ def load_hidden_state_predictor(
 
 def hidden_state_predictor_config(checkpoint_path: str) -> dict | None:
     """Model config of the run that trained a predictor (target model,
-    ``num_draft_layers``, ...): stored in an exported file, else read from
-    ``<run_dir>/config.yaml`` for ``<run_dir>/checkpoints/<file>``; None if
-    neither exists."""
+    ``num_draft_layers``, ``choice``, ...): stored in an exported file, else read
+    from ``<run_dir>/config.yaml`` for ``<run_dir>/checkpoints/<file>``; None if
+    neither exists.
+
+    Runs from before ``choice`` had two switches, ``chain`` and ``diffusion``. With
+    both off, every state was predicted from its own token and the true H[s - 1];
+    this can no longer be trained, and is reported as ``choice="unchained"``."""
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     if "predictor" in checkpoint:
-        return checkpoint.get("config")
-    config_path = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(checkpoint_path))), "config.yaml"
-    )
-    if not os.path.exists(config_path):
-        return None
-    with open(config_path) as f:
-        return yaml.safe_load(f)["model"]
+        config = checkpoint.get("config")
+    else:
+        run_dir = os.path.dirname(os.path.dirname(os.path.abspath(checkpoint_path)))
+        config_path = os.path.join(run_dir, "config.yaml")
+        if not os.path.exists(config_path):
+            return None
+        with open(config_path) as f:
+            config = yaml.safe_load(f)["model"]
+    if config is not None and "choice" not in config:
+        chain, diffusion = config.pop("chain", False), config.pop("diffusion", False)
+        config["choice"] = (
+            "chain" if chain else "diffusion" if diffusion else "unchained"
+        )
+    return config
 
 
 def export_hidden_state_predictor(checkpoint_path: str, output_path: str) -> None:
@@ -275,18 +294,16 @@ def load_encoder(
 class HiddenStatePredictorTraining(nn.Module):
     """Frozen target encoder + `HiddenStatePredictor`, trained with SmoothL1.
 
-    For each sequence, the encoder gives the ground-truth outputs H; the
-    predictor sees (embedding of x_i, H[s - 1]) for every position i and block
-    offset k = i - s < block_size (`block_pairs`) and regresses H[i].
+    For each sequence, the encoder gives the ground-truth outputs H. Every
+    position s of the response starts a block; the predictor computes the block's
+    states z_0, ..., z_{block_size - 1} as its drafter will (see the module docstring),
+    and each z_k regresses H[s + k], the state of the true token there:
 
-    With ``chain``, the context of offset k > 0 is instead the predictor's own
-    output for the previous position, as in `SEEDPredHid`'s drafter inputs:
-    z_0 = P(e_s, H[s - 1]), z_k = P(e_{s+k}, z_{k-1}); every z_k regresses
-    H[s + k], and the loss backpropagates through the whole chain.
+    - ``choice="chain"``: z_0 = P(e_s, H[s - 1]), z_k = P(e_{s+k}, z_{k-1}); the loss
+      backpropagates through the whole chain (`_chain_loss`).
+    - ``choice="diffusion"`` or ``"jacobi"``: z_k = P(e_s, H[s - 1], k) (`_block_loss`).
 
-    With ``diffusion``, the predictor sees the anchor's embedding e_s instead of
-    that of x_i, plus the offset: z_k = P(e_s, H[s - 1], k) regresses H[s + k], as in
-    `SEEDDiffusionPredHid`'s drafter inputs, where x_i is not drafted yet for k > 0.
+    The two losses are not comparable: only the chain sees the tokens x_{s+k}.
 
     The encoder is kept out of the module tree: it is never trained, never
     saved in checkpoints (which hold only the predictor), and is moved to the
@@ -301,8 +318,7 @@ class HiddenStatePredictorTraining(nn.Module):
         smooth_l1_beta: float = 1.0,
         torch_dtype: str | None = "bfloat16",
         train_on_context: bool = False,
-        chain: bool = False,
-        diffusion: bool = False,
+        choice: str = "chain",
     ):
         """
         Args:
@@ -314,28 +330,27 @@ class HiddenStatePredictorTraining(nn.Module):
             smooth_l1_beta: Beta of the SmoothL1 loss.
             torch_dtype: dtype of the encoder weights.
             train_on_context: Also train on prompt positions.
-            chain: Train the chained predictions (see the class docstring).
-            diffusion: Train a predictor for diffusion drafting (see the class
-                docstring); excludes ``chain``.
+            choice: The drafter to train for: "chain", "diffusion", or "jacobi".
         """
         super().__init__()
-        if chain and diffusion:
-            raise ValueError("chain and diffusion are different modes; set only one.")
+        if choice not in PREDICTOR_CHOICES:
+            raise ValueError(
+                f"choice must be one of {PREDICTOR_CHOICES}, not {choice!r}."
+            )
         if block_size < 1 or not smooth_l1_beta > 0:
             raise ValueError("block_size and smooth_l1_beta must be positive.")
         self.num_draft_layers = num_draft_layers
         self.block_size = block_size
         self.smooth_l1_beta = smooth_l1_beta
         self.train_on_context = train_on_context
-        self.chain = chain
-        self.diffusion = diffusion
+        self.choice = choice
         # Not a submodule (see the class docstring).
         self.__dict__["encoder"] = load_encoder(
             pretrained_model_name_or_path, num_draft_layers, torch_dtype
         )
         self.predictor = HiddenStatePredictor(
             self.encoder.embed_tokens.weight.shape[1],
-            num_offsets=block_size if diffusion else 0,
+            num_offsets=0 if choice == "chain" else block_size,
         )
 
     def forward(
@@ -370,24 +385,33 @@ class HiddenStatePredictorTraining(nn.Module):
             context_mask,
             include_context=self.training and self.train_on_context,
         )[:, 1:].bool()
-        if self.chain:
+        if self.choice == "chain":
             return self._chain_loss(embeds, hidden, loss_positions)
+        return self._block_loss(embeds, hidden, loss_positions)
+
+    def _block_loss(
+        self,
+        embeds: torch.Tensor,
+        hidden: torch.Tensor,
+        loss_positions: torch.BoolTensor,
+    ) -> HiddenStatePredictorOutput:
+        """Loss of the states predicted at once from each block's anchor."""
         rows, positions, offsets = block_pairs(loss_positions, self.block_size)
         if rows.numel() == 0:  # nothing to train on; keeps the graph for DDP
             zero = sum(p.sum() for p in self.predictor.parameters()) * 0.0
             return HiddenStatePredictorOutput(
                 loss=zero, relative_error=None if self.training else zero.detach()
             )
-        seq_len = input_ids.shape[1]
+        seq_len = hidden.shape[1]
         flat_hidden = hidden.reshape(-1, hidden.shape[-1])
         token_index = rows * seq_len + positions
         anchor_index = token_index - offsets
         prediction = self.predictor.forward_pairs(
             embeds.reshape(-1, embeds.shape[-1]),
             flat_hidden,
-            token_index=anchor_index if self.diffusion else token_index,
+            token_index=anchor_index,
             context_index=anchor_index - 1,
-            offsets=offsets if self.diffusion else None,
+            offsets=offsets,
         ).float()
         truth = flat_hidden[token_index].float()
         loss = nn.functional.smooth_l1_loss(prediction, truth, beta=self.smooth_l1_beta)
@@ -406,8 +430,7 @@ class HiddenStatePredictorTraining(nn.Module):
     ) -> HiddenStatePredictorOutput:
         """Loss of the chained predictions from every block start s >= 1: step
         k predicts H[s + k] for all starts at once. The pairs (s, k) are those
-        of `block_pairs` (s and s + k loss positions), so both modes average
-        the loss over the same pairs."""
+        of `block_pairs` (s and s + k loss positions), as in `_block_loss`."""
         num_starts = hidden.shape[1] - 2  # s = 1, ..., seq_len - 2
         context = hidden[:, :num_starts]  # H[s - 1]
         loss_sum = error_sum = 0.0

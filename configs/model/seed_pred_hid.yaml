@@ -1,6 +1,6 @@
 # SEED whose drafter reads hidden states predicted by a pretrained hidden-state
 # predictor instead of token embeddings (src/models/seed_pred_hid.py).
-# See bash_scripts/run_train_seed_tulu3_lora_pred_hid.sh.
+# See bash_scripts/train_seed_tulu3_lora_pred_hid.sh.
 _target_: src.models.seed_pred_hid.SEEDPredHid
 pretrained_model_name_or_path: ${pretrained_model_name_or_path}  # target (verifier)
 max_seq_length: ${max_seq_length}
@@ -11,7 +11,7 @@ lora_alpha: 64.0
 lora_dropout: 0.0
 torch_dtype: bfloat16
 train_on_context: false
-# Predictor checkpoint (best-rank0.pt of train_hidden_state_predictor.sh,
-# or a file from export_hidden_state_predictor).
+# Predictor checkpoint (best-rank0.pt of train_hidden_state_predictor.sh with
+# CHOICE=chain, or a file from export_hidden_state_predictor).
 predictor_checkpoint: ???
 train_predictor: false  # true: train the predictor together with the LoRA weights

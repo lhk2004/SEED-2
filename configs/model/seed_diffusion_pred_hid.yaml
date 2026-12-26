@@ -1,7 +1,7 @@
 # SEED-LoRA-Diffusion whose drafter reads hidden states predicted by a pretrained
 # hidden-state predictor instead of the embeddings of the last verified token and
 # the [MASK]s (src/models/seed_diffusion_pred_hid.py).
-# See bash_scripts/run_train_seed_tulu3_lora_diffusion_pred_hid.sh.
+# See bash_scripts/train_seed_tulu3_lora_diffusion_pred_hid.sh.
 _target_: src.models.seed_diffusion_pred_hid.SEEDDiffusionPredHid
 pretrained_model_name_or_path: ${pretrained_model_name_or_path}  # target (verifier)
 max_seq_length: ${max_seq_length}
@@ -14,6 +14,6 @@ torch_dtype: bfloat16
 train_on_context: false
 loss_decay_gamma: null  # DFlash loss decay exp(-(k-1)/gamma) on draft token k; null = uniform
 # Predictor checkpoint (best-rank0.pt of train_hidden_state_predictor.sh with
-# DIFFUSION=1, or a file from export_hidden_state_predictor).
+# CHOICE=diffusion or jacobi, or a file from export_hidden_state_predictor).
 predictor_checkpoint: ???
 train_predictor: false  # true: train the predictor together with the LoRA weights

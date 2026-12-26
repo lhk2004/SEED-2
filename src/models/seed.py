@@ -161,6 +161,10 @@ class SpeculativeOutput:
 
 
 class SEED(nn.Module):
+    # Whether a position of a block attends only to the drafter states up to its own
+    # (as the target's layers do), or to those of the whole block (`SEEDDiffusion`).
+    causal_blocks = True
+
     def __init__(
         self,
         pretrained_model_name_or_path: str,
@@ -448,18 +452,19 @@ class SEED(nn.Module):
         start = cache_length(past_key_values)
         end = start + input_ids.shape[-1]
         position_ids = torch.arange(start, end, device=input_ids.device)[None, :]
-        # The tokens attend to the whole cache and to each other. A single token
-        # needs no mask (SDPA then picks its fastest kernel); without a mask,
-        # SDPA would treat several tokens as causal.
+        # The tokens attend to the whole cache and to each other (only to earlier
+        # ones with `causal_blocks`). A single token needs no mask (SDPA then picks
+        # its fastest kernel); for several, SDPA's own causal mask would not allow
+        # for the cache.
         attention_mask = None
         if input_ids.shape[1] > 1:
-            attention_mask = additive_mask(
-                torch.ones(
-                    (input_ids.shape[0], 1, input_ids.shape[1], end),
-                    device=input_ids.device,
-                ),
-                self.target.dtype,
+            visible = torch.ones(
+                (input_ids.shape[0], 1, input_ids.shape[1], end),
+                device=input_ids.device,
             )
+            if self.causal_blocks:
+                visible = visible.tril(diagonal=start)
+            attention_mask = additive_mask(visible, self.target.dtype)
         return self.drafter(
             self._draft_inputs_embeds(input_ids, past_key_values),
             attention_mask=attention_mask,

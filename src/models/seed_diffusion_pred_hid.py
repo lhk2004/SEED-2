@@ -11,11 +11,11 @@ at once, and the drafter reads these estimates in place of the embeddings:
     k = 0, ..., block_size - 1.
 
 The tokens at k > 0 are what the block is about to draft, so the predictor cannot
-read them: a predictor of P(e(x_{s+k}), h) (CHAIN=0 or 1 of
+read them: one that reads each position's own token (CHOICE=chain of
 bash_scripts/train_hidden_state_predictor.sh) would get e([MASK]), which it never
-saw in training, and return the same state for all of k > 0. The predictor must
-therefore be trained with DIFFUSION=1, where z_k depends on the anchor and on the
-offset k (through the learned p_k). The [MASK] embedding is not used at all.
+saw in training. The predictor must therefore be trained with CHOICE=diffusion (or
+jacobi, the same predictor), where z_k depends on the anchor and on the offset k
+(through the learned p_k). The [MASK] embedding is not used at all.
 
 Everything else is inherited: loading (and optionally training) the predictor and
 keeping H next to the KV cache from `SEEDPredHid`; the block attention mask, the
@@ -36,9 +36,10 @@ class SEEDDiffusionPredHid(SEEDPredHid, SEEDDiffusion):
         num_offsets = self.predictor.num_offsets
         if num_offsets == 0:
             raise ValueError(
-                "The predictor reads each input token's embedding, but a diffusion "
-                "drafter's inputs after the first are [MASK]s; train it with "
-                "DIFFUSION=1 (bash_scripts/train_hidden_state_predictor.sh)."
+                "The predictor reads each input token's embedding, but a one-pass "
+                "drafter needs a block's states before its tokens are drafted; train "
+                "the predictor with CHOICE=diffusion or jacobi "
+                "(bash_scripts/train_hidden_state_predictor.sh)."
             )
         if num_offsets < self.block_size:
             raise ValueError(
@@ -51,7 +52,7 @@ class SEEDDiffusionPredHid(SEEDPredHid, SEEDDiffusion):
     ) -> torch.Tensor:
         """Predicted states of a block's n positions, computed at once from its
         first token (the anchor) and the encoder output before it; the other
-        ``token_embeds`` ([MASK]s) only give n.
+        ``token_embeds`` (placeholders) only give n.
 
         Args:
             token_embeds: Shape (..., n, d).

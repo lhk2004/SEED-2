@@ -65,6 +65,8 @@ def crop_cache(past_key_values: DynamicCache, length: int) -> None:
 
 
 class SEEDDiffusion(SEED):
+    causal_blocks = False
+
     def __init__(
         self,
         mask_token_id: int = 151669,
@@ -91,7 +93,10 @@ class SEEDDiffusion(SEED):
             raise ValueError(f"mask_token_id must be in [0, {num_embeddings}).")
         self.mask_token_id = mask_token_id
         self.loss_decay_gamma = loss_decay_gamma
-        self.block_mask = drafter_diffusion_mask(self.max_seq_length, self.block_size)
+        if not self.causal_blocks:  # else SEED's mask (subclasses)
+            self.block_mask = drafter_diffusion_mask(
+                self.max_seq_length, self.block_size
+            )
 
     def _drafter_input_ids(self, input_ids: torch.LongTensor) -> torch.LongTensor:
         """Keep the first token of each block (the last verified token at

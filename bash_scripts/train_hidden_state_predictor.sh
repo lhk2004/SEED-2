@@ -1,42 +1,41 @@
 #!/bin/bash
-# Train the hidden-state predictor z = W2 SiLU(W1 [RMSNorm(e) || RMSNorm(h)]) of
+# Train the hidden-state predictor P(e, h) = W2 SiLU(W1 [RMSNorm(e) || RMSNorm(h)]) of
 # src/models/hidden_state_predictor.py on the self-distilled Tulu3 data.
 #
-# For each input token x_i of the drafter, z predicts the output of target layer
-# L - N_DECODER_LAYERS (the encoder's last layer) at x_i, from the embedding e
-# of x_i and the encoder's output h at the last context token. Training is
-# online: every batch runs through the frozen target's first
-# L - N_DECODER_LAYERS layers, whose outputs are the targets of a SmoothL1 loss.
-# Only W1 and W2 are trained (and checkpointed).
+# It gives a LoRA drafter (copies of the target's last N_DECODER_LAYERS layers) the
+# input those layers expect: the output H of target layer L - N_DECODER_LAYERS (the
+# encoder's last layer), instead of raw token embeddings. Training is online: every
+# batch runs through the frozen target's first L - N_DECODER_LAYERS layers, whose
+# outputs are the targets of a SmoothL1 loss. Only the predictor is trained (and
+# checkpointed).
+#
+# CHOICE is the kind of drafter to train for. With s the first position of a block (the
+# last verified token, or anchor), z_k predicts H[s + k] for k = 0, ..., BLOCK_SIZE - 1:
+#
+#   CHOICE=chain (default), one token per drafter pass:
+#       z_0 = P(e(x_s), H[s - 1]),  z_k = P(e(x_{s+k}), z_{k-1})
+#     for train_seed_tulu3_lora_pred_hid.sh. The loss backpropagates through the chain.
+#
+#   CHOICE=diffusion or CHOICE=jacobi, the whole block in one drafter pass:
+#       z_k = W2 SiLU(W1 [RMSNorm(e(x_s)) || RMSNorm(H[s - 1])] + p_k)
+#     for train_seed_tulu3_lora_diffusion_pred_hid.sh and
+#     train_seed_tulu3_lora_jacobi_pred_hid.sh. The tokens after x_s are not drafted yet
+#     when the states are needed, so all states come from x_s, with a learned vector
+#     p_k per offset. The two choices train the same predictor (only the run name
+#     differs) and both drafters accept either, so one run serves both.
+#
+# The loss of chain, which sees the tokens x_{s+k}, is not comparable with the others'.
 #
 # Usage (any GPU count; BATCH_SIZE must be divisible by it):
-#   CUDA_VISIBLE_DEVICES=0,1,2,3 bash bash_scripts/train_single_hidden_state_predictor.sh
+#   CHOICE=jacobi CUDA_VISIBLE_DEVICES=0,1,2,3 bash bash_scripts/train_hidden_state_predictor.sh
 # Override any variable below from the environment, e.g.
 # MODEL_NAME_OR_PATH=Qwen/Qwen3-8B or N_DECODER_LAYERS=2; extra arguments are passed
 # to Hydra. Rerunning with the same RUN_NAME resumes from the run's latest checkpoint.
+# INIT_CKPT=<run_dir>/checkpoints/best-rank0.pt starts from the weights of another
+# predictor of the same CHOICE (diffusion and jacobi are interchangeable, and need the
+# same BLOCK_SIZE).
 # Speed with one L40S: ~10 sequences/s for Qwen3-8B (encoder = first 31 layers),
 # ~17 for Qwen3-4B.
-#
-# Chain mode (CHAIN=1), for the drafter of run_train_seed_tulu3_lora_pred_hid.sh:
-# there, only the first draft step's context h is a true encoder output; every
-# later step's h is the predictor's own previous output. A predictor trained
-# only on true contexts (CHAIN=0) diverges after ~6 chained steps; CHAIN=1
-# trains the chain itself (BLOCK_SIZE steps from every start, backpropagating
-# through it). Fine-tune a CHAIN=0 predictor this way with INIT_CKPT, e.g.
-#   CHAIN=1 INIT_CKPT=<run_dir>/checkpoints/best-rank0.pt MAX_DURATION=2048ba \
-#     CUDA_VISIBLE_DEVICES=2 bash bash_scripts/train_single_hidden_state_predictor.sh
-#
-# Diffusion mode (DIFFUSION=1), for the drafter of
-# run_train_seed_tulu3_lora_diffusion_pred_hid.sh: that drafter fills a whole block
-# in one pass, so the predictor must give all BLOCK_SIZE states before any token
-# after the first (the anchor) is known. CHAIN=0 is not enough: it reads the true
-# token x_{s+k} at offset k, which is unknown while drafting, and for [MASK]s in its
-# place it would return the same state at every offset. DIFFUSION=1 instead trains
-#   z_k = W2 SiLU(W1 [RMSNorm(e(x_s)) || RMSNorm(h)] + p_k),  k = 0, ..., BLOCK_SIZE - 1,
-# with a learned vector p_k per offset, on the same targets. Its loss is not
-# comparable with that of CHAIN=0/1, which see the true tokens. It implies CHAIN=0,
-# and INIT_CKPT must be another DIFFUSION=1 predictor with the same BLOCK_SIZE.
-#   DIFFUSION=1 CUDA_VISIBLE_DEVICES=0,1,2,3 bash bash_scripts/train_hidden_state_predictor.sh
 set -eo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -63,8 +62,7 @@ DISTILL_RAW_FILE=${DISTILL_RAW_FILE:-${DISTILL_DATA_ROOT}/${DISTILL_FILE_STEM}.j
 DISTILL_TOKENIZER_NAME_OR_PATH=${DISTILL_TOKENIZER_NAME_OR_PATH:-${MODEL_NAME_OR_PATH}}
 OUTPUT_ROOT=${OUTPUT_ROOT:-/data/shared_data/hankun/outputs}
 N_DECODER_LAYERS=${N_DECODER_LAYERS:-2}  # ground truth: output of target layer L - N_DECODER_LAYERS
-DIFFUSION=${DIFFUSION:-0}  # 1: train a predictor for diffusion drafting (all states of a block from its first token)
-CHAIN=${CHAIN:-$(( DIFFUSION == 1 ? 0 : 1 ))}  # 1: train chained predictions (best for AR drafting). 0: train all predictions based on the last context token's target hidden state
+CHOICE=${CHOICE:-chain}  # drafter to train for: chain | diffusion | jacobi (see above)
 INIT_CKPT=${INIT_CKPT:-}  # optional predictor checkpoint to start from (weights only)
 BLOCK_SIZE=${BLOCK_SIZE:-16}
 
@@ -81,8 +79,12 @@ EVAL_INTERVAL=${EVAL_INTERVAL:-512ba}
 SAVE_INTERVAL=${SAVE_INTERVAL:-512ba}
 EVAL_SEQS=${EVAL_SEQS:-512}  # first EVAL_SEQS sequences of the eval split
 
-if [[ "${DIFFUSION}" == 1 && "${CHAIN}" == 1 ]]; then
-  echo "DIFFUSION=1 and CHAIN=1 are different modes; set only one." >&2
+case "${CHOICE}" in
+  chain|diffusion|jacobi) ;;
+  *) echo "CHOICE must be chain, diffusion, or jacobi." >&2; exit 1 ;;
+esac
+if [[ -n "${CHAIN:-}${DIFFUSION:-}" ]]; then
+  echo "CHAIN and DIFFUSION were replaced by CHOICE=chain|diffusion|jacobi; unset them." >&2
   exit 1
 fi
 
@@ -132,17 +134,7 @@ PY_CHECK
 fi
 
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
-MODE_TAG=""
-CHAIN_ARG=false
-if [[ "${CHAIN}" == 1 ]]; then
-  MODE_TAG="_chain"
-  CHAIN_ARG=true
-fi
-DIFFUSION_ARG=false
-if [[ "${DIFFUSION}" == 1 ]]; then
-  MODE_TAG="_diffusion"
-  DIFFUSION_ARG=true
-fi
+MODE_TAG="_${CHOICE}"
 INIT_ARGS=()
 if [[ -n "${INIT_CKPT}" ]]; then
   if [[ ! -f "${INIT_CKPT}" ]]; then
@@ -174,8 +166,7 @@ composer -n "${NUM_VISIBLE_DEVICES}" scripts/train.py \
   model.num_draft_layers="${N_DECODER_LAYERS}" \
   model.block_size="${BLOCK_SIZE}" \
   model.smooth_l1_beta="${SMOOTH_L1_BETA}" \
-  model.chain="${CHAIN_ARG}" \
-  model.diffusion="${DIFFUSION_ARG}" \
+  model.choice="${CHOICE}" \
   model.train_on_context=false \
   training.global_batch_size="${BATCH_SIZE}" \
   training.grad_accum="$(( BATCH_SIZE / NUM_VISIBLE_DEVICES / MICRO_BATCH_SIZE ))" \

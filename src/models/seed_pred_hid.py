@@ -100,13 +100,13 @@ class SEEDPredHid(SEED):
         uses it. ``config``: its training run's model config, if known."""
         if self.predictor.num_offsets:
             raise ValueError(
-                "The predictor was trained for diffusion drafting (DIFFUSION=1); "
-                "SEEDPredHid needs one trained in chain mode (CHAIN=1)."
+                "The predictor was trained for one-pass drafting (CHOICE=diffusion "
+                "or jacobi); SEEDPredHid needs one trained with CHOICE=chain."
             )
-        if config is not None and not config.get("chain", False):
+        if config is not None and config["choice"] != "chain":
             print(
-                "WARNING: the hidden-state predictor was not trained in chain "
-                "mode; its chained predictions diverge after a few draft steps."
+                "WARNING: the hidden-state predictor was not trained with "
+                "CHOICE=chain; its chained predictions diverge after a few draft steps."
             )
 
     def _save_encoder_states(self, module, args, output) -> None:

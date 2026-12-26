@@ -1,4 +1,7 @@
 #!/bin/bash
+# MATH-500 speculative decoding with a drafter trained by
+# bash_scripts/train_seed_tulu3_lora_diffusion.sh. The other one-pass drafters have
+# their own scripts: evaluate_math500_lora_{diffusion_pred_hid,jacobi,jacobi_pred_hid}.sh.
 set -eo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,6 +17,10 @@ set -u
 # 6 epochs
 MODEL_PATH=${MODEL_PATH:-/data/shared_data/hankun/outputs/tulu3_4096_seed_lora_diffusion_block7_8b_dec5_rank256_lr1e-4_bsz32_20261114_172856}
 
+if ! grep -qs "_target_: src.models.seed_diffusion.SEEDDiffusion$" "${MODEL_PATH}/config.yaml"; then
+  echo "Error: MODEL_PATH='${MODEL_PATH}' is not a run of train_seed_tulu3_lora_diffusion.sh." >&2
+  exit 1
+fi
 if [[ "${MODEL_PATH}" == *"4b"* ]]; then
   QWEN_MODEL=${QWEN_MODEL:-Qwen/Qwen3-4B}
 elif [[ "${MODEL_PATH}" == *"8b"* ]]; then
@@ -27,7 +34,7 @@ MAX_NEW_TOKENS=${MAX_NEW_TOKENS:-4096}
 # Positions per drafter block (1 head + [MASK]s); null: the run's training block
 # size. Drafts per round: BLOCK_SIZE, or BLOCK_SIZE - 1 with MERGE_DRAFT_VERIFY.
 BLOCK_SIZE=${BLOCK_SIZE:-null}
-DO_SAMPLE=${DO_SAMPLE:-true}
+DO_SAMPLE=${DO_SAMPLE:-false}
 TEMPERATURE=${TEMPERATURE:-1.0}
 MATH500_NUM_SAMPLES=${MATH500_NUM_SAMPLES:-null}  # null for all, or an integer
 
