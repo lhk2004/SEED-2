@@ -17,3 +17,6 @@ loss_decay_gamma: null  # DFlash loss decay exp(-(k-1)/gamma) on draft token k; 
 # CHOICE=jacobi or diffusion, or a file from export_hidden_state_predictor).
 predictor_checkpoint: ???
 train_predictor: false  # true: train the predictor together with the LoRA weights
+# Drafter passes per block: 1 drafts it once, 2 also revises that draft once, ...
+# (bash_scripts/train_seed_tulu3_lora_jacobi_pred_hid_self_refine.sh)
+num_steps: 1

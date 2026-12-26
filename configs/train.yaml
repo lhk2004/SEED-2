@@ -86,8 +86,9 @@ composer:
       clipping_type: norm
       clipping_threshold: 1.0
   callbacks:
-    # Reports train/Loss, eval/Loss, and eval/AcceptedTokensPerPass only. Without
-    # it, Composer adds time/*, trainer/*, and loss/train/total.
+    # Reports train/Loss, eval/Loss, and eval/AcceptedTokensPerPass (with num_steps
+    # > 1 also eval/AcceptedTokensStep1, ... of the drafts before the last) only.
+    # Without it, Composer adds time/*, trainer/*, and loss/train/total.
     report_only_model_metrics:
       _target_: src.training.ReportOnlyModelMetrics
     # Console log only (not W&B): tokens seen, elapsed time, remaining time.

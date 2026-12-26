@@ -11,12 +11,13 @@ class LMOutput(ModelOutput):
     """Forward output used by the training loss and metrics.
 
     ``accepted_tokens`` (SEED in evaluation mode only) holds the draft tokens the
-    target accepts in each round of greedy decoding (`SEED._greedy_rounds`).
+    target accepts in each round of greedy decoding, one tensor for each of the
+    ``num_steps`` drafts of a block (`SEED._greedy_rounds`).
     """
 
     loss: torch.FloatTensor | None = None
     logits: torch.FloatTensor | None = None
-    accepted_tokens: torch.LongTensor | None = None
+    accepted_tokens: tuple[torch.LongTensor, ...] | None = None
 
 
 def loss_mask(

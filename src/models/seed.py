@@ -164,6 +164,9 @@ class SEED(nn.Module):
     # Whether a position of a block attends only to the drafter states up to its own
     # (as the target's layers do), or to those of the whole block (`SEEDDiffusion`).
     causal_blocks = True
+    # Times a block is drafted before the target verifies it: once, plus the
+    # revisions of `SEEDDiffusionPredHid`.
+    num_steps = 1
 
     def __init__(
         self,
@@ -222,9 +225,9 @@ class SEED(nn.Module):
         attention_mask: torch.LongTensor | None = None,
         context_mask: torch.LongTensor | None = None,
     ) -> LMOutput:
-        """Next-token loss of the drafter, given the target's KV cache. In
-        evaluation mode, also the draft tokens the target accepts
-        (`_greedy_rounds`).
+        """Next-token loss of the drafter, given the target's KV cache (the mean over
+        its ``num_steps`` drafts of every block). In evaluation mode, also the draft
+        tokens the target accepts (`_greedy_rounds`).
 
         Trailing padding (examples are padded to ``max_seq_length``) is cut off
         first, which only saves time; the logits cover the remaining positions."""
@@ -262,7 +265,9 @@ class SEED(nn.Module):
                 use_cache=True,
             )
         past_key_values = target_output.past_key_values
-        logits = self._block_logits(input_ids, attention_mask, past_key_values)
+        step_logits = self._block_step_logits(
+            input_ids, attention_mask, past_key_values
+        )
 
         targets = input_ids[:, 1:]
         mask = loss_mask(
@@ -270,19 +275,25 @@ class SEED(nn.Module):
             context_mask,
             include_context=self.training and self.train_on_context,
         )[:, 1:]
-        shifted_logits = logits[:, :-1, :]
         flat_mask = mask.contiguous().view(-1).bool()
-        flat_logits = shifted_logits.contiguous().view(-1, logits.size(-1))[flat_mask]
         flat_targets = targets.contiguous().view(-1)[flat_mask]
         weights = self._loss_weights(seq_len - 1, input_ids.device)
-        if weights is None:
-            loss = nn.functional.cross_entropy(flat_logits, flat_targets)
-        else:
+        if weights is not None:
             flat_weights = weights.expand_as(mask).reshape(-1)[flat_mask]
-            token_losses = nn.functional.cross_entropy(
-                flat_logits, flat_targets, reduction="none"
-            )
-            loss = (flat_weights * token_losses).sum() / flat_weights.sum()
+        losses = []
+        for logits in step_logits:
+            shifted_logits = logits[:, :-1, :]
+            flat_logits = shifted_logits.contiguous().view(-1, logits.size(-1))[
+                flat_mask
+            ]
+            if weights is None:
+                losses.append(nn.functional.cross_entropy(flat_logits, flat_targets))
+            else:
+                token_losses = nn.functional.cross_entropy(
+                    flat_logits, flat_targets, reduction="none"
+                )
+                losses.append((flat_weights * token_losses).sum() / flat_weights.sum())
+        loss = sum(losses) / len(losses)
         accepted_tokens = None
         if not self.training:
             accepted_tokens = self._greedy_rounds(
@@ -292,7 +303,19 @@ class SEED(nn.Module):
                 past_key_values,
                 target_output.last_hidden_state,
             )
-        return LMOutput(loss=loss, logits=logits, accepted_tokens=accepted_tokens)
+        return LMOutput(
+            loss=loss, logits=step_logits[-1], accepted_tokens=accepted_tokens
+        )
+
+    def _block_step_logits(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: torch.LongTensor,
+        past_key_values: DynamicCache,
+        start: int = 0,
+    ) -> list[torch.Tensor]:
+        """`_block_logits` of each of the ``num_steps`` drafts of the blocks."""
+        return [self._block_logits(input_ids, attention_mask, past_key_values, start)]
 
     def _block_logits(
         self,
@@ -300,11 +323,13 @@ class SEED(nn.Module):
         attention_mask: torch.LongTensor,
         past_key_values: DynamicCache,
         start: int = 0,
+        inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Drafter logits at positions ``start``, ``start + 1``, ..., split into
         blocks of ``block_size`` positions from ``start`` on. A block attends to
         the target's states (``past_key_values``) of all tokens before it and to
-        its own drafter states."""
+        its own drafter states. ``inputs_embeds``: the drafter's input states, if
+        not those of `_block_inputs_embeds`."""
         seq_len = input_ids.shape[1]
         num_queries = seq_len - start
         earlier_blocks, own_block = self.block_mask[:num_queries].chunk(2, dim=1)
@@ -322,8 +347,10 @@ class SEED(nn.Module):
             & torch.cat([attention_mask, drafter_tokens], dim=1)[:, None, :]
             & drafter_tokens[..., None]
         )[:, None, ...]
+        if inputs_embeds is None:
+            inputs_embeds = self._block_inputs_embeds(input_ids, start)
         return self.drafter(
-            self._block_inputs_embeds(input_ids, start),
+            inputs_embeds,
             attention_mask=additive_mask(drafter_mask, torch.float),
             position_ids=torch.arange(start, seq_len, device=input_ids.device)[None, :],
             past_key_values=past_key_values,
@@ -337,8 +364,10 @@ class SEED(nn.Module):
         context_mask: torch.LongTensor,
         past_key_values: DynamicCache,
         hidden_states: torch.Tensor,
-    ) -> torch.LongTensor:
-        """Draft tokens the target accepts in each round of greedy decoding.
+    ) -> tuple[torch.LongTensor, ...]:
+        """Draft tokens the target accepts in each round of greedy decoding, if it
+        verifies the first, second, ..., last of the ``num_steps`` drafts of a block
+        (one tensor each; real decoding verifies the last).
 
         Replays `generate` along the responses with blocks of ``block_size`` draft
         tokens (for SEED: without ``conf_seg`` and ``tree_attn``). A round accepts
@@ -364,28 +393,33 @@ class SEED(nn.Module):
         past_key_values.crop(seq_len)
         target_tokens = self.target.lm_head(hidden_states[:, first:seq_len]).argmax(-1)
 
-        # Accepted tokens of the block at every position, from block_size drafter
-        # passes that each cover every block_size-th position.
-        accepted = input_ids.new_zeros((batch_size, seq_len))
+        # Accepted tokens of each draft of the block at every position, from
+        # block_size runs of the drafter that each cover every block_size-th position.
+        accepted = input_ids.new_zeros((self.num_steps, batch_size, seq_len))
         for start in range(first, min(first + self.block_size, last)):
-            drafts = self._block_logits(
+            step_logits = self._block_step_logits(
                 input_ids, attention_mask, past_key_values, start
-            ).argmax(-1)
-            matches = (drafts == target_tokens[:, start - first :]).long()
-            matches = nn.functional.pad(
-                matches, (0, -matches.shape[1] % self.block_size)
             )
-            blocks = matches.view(batch_size, -1, self.block_size)
-            accepted[:, start :: self.block_size] = blocks.cumprod(-1).sum(-1)
+            for step, logits in enumerate(step_logits):
+                drafts = logits.argmax(-1)
+                matches = (drafts == target_tokens[:, start - first :]).long()
+                matches = nn.functional.pad(
+                    matches, (0, -matches.shape[1] % self.block_size)
+                )
+                blocks = matches.view(batch_size, -1, self.block_size)
+                accepted[step, :, start :: self.block_size] = blocks.cumprod(-1).sum(-1)
 
-        rounds = []
-        for row, position, end in zip(
-            accepted.tolist(), firsts.tolist(), lasts.tolist()
-        ):
-            while position < end:
-                rounds.append(min(row[position], end - position))
-                position += rounds[-1] + 1
-        return input_ids.new_tensor(rounds)
+        step_rounds = []
+        for step_accepted in accepted.tolist():
+            rounds = []
+            for row, position, end in zip(
+                step_accepted, firsts.tolist(), lasts.tolist()
+            ):
+                while position < end:
+                    rounds.append(min(row[position], end - position))
+                    position += rounds[-1] + 1
+            step_rounds.append(input_ids.new_tensor(rounds))
+        return tuple(step_rounds)
 
     def _block_inputs_embeds(
         self, input_ids: torch.LongTensor, start: int
@@ -446,9 +480,14 @@ class SEED(nn.Module):
         ).last_hidden_state
 
     def _draft_logits(
-        self, input_ids: torch.LongTensor, past_key_values: DynamicCache
+        self,
+        input_ids: torch.LongTensor,
+        past_key_values: DynamicCache,
+        inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Drafter logits for tokens following the cache (which keeps their states)."""
+        """Drafter logits for tokens following the cache (which keeps their states).
+        ``inputs_embeds``: the drafter's input states, if not those of
+        `_draft_inputs_embeds`."""
         start = cache_length(past_key_values)
         end = start + input_ids.shape[-1]
         position_ids = torch.arange(start, end, device=input_ids.device)[None, :]
@@ -465,8 +504,10 @@ class SEED(nn.Module):
             if self.causal_blocks:
                 visible = visible.tril(diagonal=start)
             attention_mask = additive_mask(visible, self.target.dtype)
+        if inputs_embeds is None:
+            inputs_embeds = self._draft_inputs_embeds(input_ids, past_key_values)
         return self.drafter(
-            self._draft_inputs_embeds(input_ids, past_key_values),
+            inputs_embeds,
             attention_mask=attention_mask,
             position_ids=position_ids,
             past_key_values=past_key_values,

@@ -28,8 +28,9 @@ else
   exit 1
 fi
 CKPT=${CKPT:-best}
-if [[ ! -f "${MODEL_PATH}/checkpoints/${CKPT}-rank0.pt" ]]; then
-  echo "Error: ${MODEL_PATH}/checkpoints/${CKPT}-rank0.pt not found (no checkpoint saved yet?)." >&2
+# Either file will do: the weights-only one is extracted from the other when first loaded.
+if [[ ! -f "${MODEL_PATH}/checkpoints/${CKPT}-rank0.pt" && ! -f "${MODEL_PATH}/checkpoints/${CKPT}-rank0_weights_only.pt" ]]; then
+  echo "Error: neither ${CKPT}-rank0.pt nor ${CKPT}-rank0_weights_only.pt in ${MODEL_PATH}/checkpoints (no checkpoint saved yet?)." >&2
   exit 1
 fi
 MAX_NEW_TOKENS=${MAX_NEW_TOKENS:-4096}

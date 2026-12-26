@@ -36,7 +36,7 @@ from transformers import GenerationConfig, StoppingCriteriaList
 from transformers.cache_utils import DynamicCache
 from transformers.generation import EosTokenCriteria, MaxLengthCriteria
 
-from src.models.seed import SEED, SpeculativeOutput
+from src.models.seed import SEED, SpeculativeOutput, cache_length
 
 
 def drafter_diffusion_mask(seq_len: int, block_size: int) -> torch.BoolTensor:
@@ -125,6 +125,16 @@ class SEEDDiffusion(SEED):
         offsets = torch.arange(num_targets, device=device) % self.block_size
         return torch.exp(-offsets.float() / self.loss_decay_gamma)
 
+    def _draft_block(
+        self, block: torch.LongTensor, past_key_values: DynamicCache
+    ) -> torch.Tensor:
+        """Drafter logits for ``block`` (the last verified token and its [MASK]s),
+        which follows the cache; the cache is left as it was."""
+        length = cache_length(past_key_values)
+        logits = self._draft_logits(block, past_key_values)
+        crop_cache(past_key_values, length)
+        return logits
+
     @torch.inference_mode()
     def generate(
         self,
@@ -135,6 +145,7 @@ class SEEDDiffusion(SEED):
         max_length: int | None = None,
         block_size: int | None = None,
         disable_pbar: bool = False,
+        **draft_options,
     ) -> SpeculativeOutput:
         """Speculative decoding with one drafter forward pass per round.
 
@@ -153,6 +164,7 @@ class SEEDDiffusion(SEED):
             inputs: Prompt token ids of shape (1, prompt_length).
             stopping_criteria: Evaluated on the generated tokens only.
             block_size: Draft tokens per round (default: the training block size).
+            draft_options: Passed to `_draft_block` (which takes none here).
         """
         generation_config = generation_config or GenerationConfig()
         do_sample = bool(generation_config.do_sample)
@@ -247,8 +259,9 @@ class SEEDDiffusion(SEED):
             # --- Draft: the whole block in one drafter pass. The full block is
             # always used (as in training), even when fewer tokens are needed.
             block[:, 0] = samples[:, start_idx - 1]
-            logits = self._draft_logits(block, past_key_values)[:, :draft_len]
-            crop_cache(past_key_values, start_idx - 1)  # drop the drafter's states
+            logits = self._draft_block(block, past_key_values, **draft_options)[
+                :, :draft_len
+            ]
             draft_probs = probabilities(logits)
             draft = (
                 torch.multinomial(draft_probs[0], 1).T

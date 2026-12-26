@@ -17,15 +17,16 @@ cd "${SCRIPT_DIR}/.."
 source setup_env.sh
 set -u
 
-MODEL_PATH=${MODEL_PATH:-/data/shared_data/hankun/outputs/tulu3_4096_seed_lora_predhid_block16_4b_dec5_rank512_lr2e-4_bsz32_20261221_000700}
-if [[ "${MODEL_PATH}" == *"4b"* ]]; then
-  QWEN_MODEL=${QWEN_MODEL:-Qwen/Qwen3-4B}
-elif [[ "${MODEL_PATH}" == *"8b"* ]]; then
-  QWEN_MODEL=${QWEN_MODEL:-Qwen/Qwen3-8B}
-else
-  echo "Error: MODEL_PATH must contain either '4b' or '8b' to determine the QWEN model."
-  exit 1
-fi
+MODEL_PATH=${MODEL_PATH:-/data/shared_data/hankun/outputs/LoRA-AR-Predict-Hidden-Qwen3-4B}
+# if [[ "${MODEL_PATH}" == *"4b"* ]]; then
+#   QWEN_MODEL=${QWEN_MODEL:-Qwen/Qwen3-4B}
+# elif [[ "${MODEL_PATH}" == *"8b"* ]]; then
+#   QWEN_MODEL=${QWEN_MODEL:-Qwen/Qwen3-8B}
+# else
+#   echo "Error: MODEL_PATH must contain either '4b' or '8b' to determine the QWEN model."
+#   exit 1
+# fi
+QWEN_MODEL=Qwen/Qwen3-4B
 CKPT=${CKPT:-best}
 MAX_NEW_TOKENS=${MAX_NEW_TOKENS:-4096}
 BLOCK_SIZE=${BLOCK_SIZE:-4}
@@ -39,8 +40,9 @@ if [[ ! -f "${MODEL_PATH}/predictor.pt" ]]; then
   echo "Error: ${MODEL_PATH}/predictor.pt not found; MODEL_PATH must be a run of run_train_seed_tulu3_lora_pred_hid.sh." >&2
   exit 1
 fi
-if [[ ! -f "${MODEL_PATH}/checkpoints/${CKPT}-rank0.pt" ]]; then
-  echo "Error: ${MODEL_PATH}/checkpoints/${CKPT}-rank0.pt not found (no checkpoint saved yet?)." >&2
+# Either file will do: the weights-only one is extracted from the other when first loaded.
+if [[ ! -f "${MODEL_PATH}/checkpoints/${CKPT}-rank0.pt" && ! -f "${MODEL_PATH}/checkpoints/${CKPT}-rank0_weights_only.pt" ]]; then
+  echo "Error: neither ${CKPT}-rank0.pt nor ${CKPT}-rank0_weights_only.pt in ${MODEL_PATH}/checkpoints (no checkpoint saved yet?)." >&2
   exit 1
 fi
 

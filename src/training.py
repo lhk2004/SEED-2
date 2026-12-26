@@ -45,18 +45,22 @@ class AcceptedTokensPerPass(Metric):
     token is not counted.
 
     `SEEDDiffusion` fills a block in one forward pass, `SEED` in ``block_size``
-    passes of one token each, so for `SEED` this is per block, not per token."""
+    passes of one token each, so for `SEED` this is per block, not per token.
+    A drafter with ``num_steps`` > 1 drafts a block that many times: ``step`` is the
+    index of the draft to verify, by default the last one, as in real decoding."""
 
     full_state_update = False
 
-    def __init__(self, dist_sync_on_step: bool = False):
+    def __init__(self, step: int = -1, dist_sync_on_step: bool = False):
         super().__init__(dist_sync_on_step=dist_sync_on_step)
+        self.step = step
         self.add_state("total_accepted", default=torch.tensor(0), dist_reduce_fx="sum")
         self.add_state("total_passes", default=torch.tensor(0), dist_reduce_fx="sum")
 
     def update(self, output: LMOutput, target: Any = None) -> None:
-        self.total_accepted += output["accepted_tokens"].sum()
-        self.total_passes += output["accepted_tokens"].numel()
+        accepted_tokens = output["accepted_tokens"][self.step]
+        self.total_accepted += accepted_tokens.sum()
+        self.total_passes += accepted_tokens.numel()
 
     def compute(self) -> torch.Tensor:
         return self.total_accepted / self.total_passes
@@ -82,12 +86,15 @@ class RelativeError(Metric):
 
 
 def _metrics(model: torch.nn.Module, is_train: bool) -> dict[str, Metric]:
-    metrics = [Loss()]
+    metrics = {"Loss": Loss()}
     if isinstance(model, SEED) and not is_train:
-        metrics.append(AcceptedTokensPerPass())
+        metrics["AcceptedTokensPerPass"] = AcceptedTokensPerPass()
+        # What verifying an earlier draft instead would give.
+        for step in range(model.num_steps - 1):
+            metrics[f"AcceptedTokensStep{step + 1}"] = AcceptedTokensPerPass(step)
     if isinstance(model, HiddenStatePredictorTraining) and not is_train:
-        metrics.append(RelativeError())
-    return {m.__class__.__name__: m for m in metrics}
+        metrics["RelativeError"] = RelativeError()
+    return metrics
 
 
 class ComposerLM(ComposerModel):

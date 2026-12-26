@@ -1,6 +1,7 @@
 #!/bin/bash
 # MATH-500 speculative decoding with a drafter trained by
-# bash_scripts/train_seed_tulu3_lora_diffusion_pred_hid.sh (one bidirectional pass over predicted states).
+# bash_scripts/train_seed_tulu3_lora_diffusion_pred_hid.sh (one bidirectional pass over predicted states)
+# or bash_scripts/train_seed_tulu3_lora_diffusion_pred_hid_self_refine.sh (NUM_STEPS passes).
 # The predictor is loaded with the drafter from the checkpoint (if it was trained
 # jointly, these are its trained weights). The run directory's predictor.pt, which
 # training started from, must still be there.
@@ -19,7 +20,7 @@ set -u
 
 MODEL_PATH=${MODEL_PATH:-}  # required: the training run's directory
 if ! grep -qs "_target_: src.models.seed_diffusion_pred_hid.SEEDDiffusionPredHid$" "${MODEL_PATH}/config.yaml"; then
-  echo "Error: MODEL_PATH='${MODEL_PATH}' is not a run of train_seed_tulu3_lora_diffusion_pred_hid.sh." >&2
+  echo "Error: MODEL_PATH='${MODEL_PATH}' is not a run of train_seed_tulu3_lora_diffusion_pred_hid[_self_refine].sh." >&2
   exit 1
 fi
 if [[ ! -f "${MODEL_PATH}/predictor.pt" ]]; then
@@ -35,14 +36,19 @@ else
   exit 1
 fi
 CKPT=${CKPT:-best}
-if [[ ! -f "${MODEL_PATH}/checkpoints/${CKPT}-rank0.pt" ]]; then
-  echo "Error: ${MODEL_PATH}/checkpoints/${CKPT}-rank0.pt not found (no checkpoint saved yet?)." >&2
+# Either file will do: the weights-only one is extracted from the other when first loaded.
+if [[ ! -f "${MODEL_PATH}/checkpoints/${CKPT}-rank0.pt" && ! -f "${MODEL_PATH}/checkpoints/${CKPT}-rank0_weights_only.pt" ]]; then
+  echo "Error: neither ${CKPT}-rank0.pt nor ${CKPT}-rank0_weights_only.pt in ${MODEL_PATH}/checkpoints (no checkpoint saved yet?)." >&2
   exit 1
 fi
 MAX_NEW_TOKENS=${MAX_NEW_TOKENS:-4096}
 # Positions per drafter block (one predicted state each), which is also the number of draft
 # tokens per round; null: the run's training block size. At most the predictor's.
 BLOCK_SIZE=${BLOCK_SIZE:-null}
+# Drafter passes per round (1: draft once, 2: also revise that draft once, ...); null: as
+# the run was trained. E.g. NUM_STEPS=1 shows what a self-refining drafter does without
+# its revisions.
+NUM_STEPS=${NUM_STEPS:-null}
 DO_SAMPLE=${DO_SAMPLE:-false}
 TEMPERATURE=${TEMPERATURE:-1.0}
 MATH500_NUM_SAMPLES=${MATH500_NUM_SAMPLES:-null}  # null for all, or an integer
@@ -59,6 +65,7 @@ accelerate launch scripts/eval.py \
   generation_config.temperature="${TEMPERATURE}" \
   'stopping_criteria=[eos,max_new_tokens]' \
   seed_decoding.block_size="${BLOCK_SIZE}" \
+  +seed_decoding.num_steps="${NUM_STEPS}" \
   '~seed_decoding.conf_seg' \
   '~seed_decoding.tree_attn' \
   "$@"

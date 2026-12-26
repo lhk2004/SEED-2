@@ -103,6 +103,11 @@ def load_model_from_run(
     with open(os.path.join(run_dir, "config.yaml")) as f:
         config = yaml.safe_load(f)
     model_cfg = _upgrade_legacy_model_config(config["model"])
+    predictor_path = os.path.join(run_dir, "predictor.pt")
+    if "predictor_checkpoint" in model_cfg and os.path.exists(predictor_path):
+        # The run's own copy. The config has the path it had where the run was
+        # trained, which is wrong once the run directory is moved or downloaded.
+        model_cfg["predictor_checkpoint"] = predictor_path
     model = hydra.utils.instantiate(model_cfg, _convert_="all")
 
     checkpoint_dir = os.path.join(run_dir, "checkpoints")
