@@ -6,6 +6,6 @@ smooth_l1_beta: 1.0
 torch_dtype: bfloat16
 train_on_context: false
 # The drafter to train for. chain (SEEDPredHid): z_k = P(e_k, z_{k-1}). diffusion
-# (SEEDDiffusionPredHid) or jacobi (SEEDJacobiPredHid): z_k = P(e_anchor, h, k) for all
-# offsets k at once; these two are the same predictor.
+# (SEEDDiffusionPredHid, SEEDJacobiPredHid): z_k = P(e_anchor, h, p_k) for all offsets k
+# at once. jacobi (SEEDJacobiForcing): z_k = P(e_k, z_0, p_k) for all k > 0 at once.
 choice: chain

@@ -19,13 +19,21 @@ drafter fills the block. ``choice`` names the drafter:
 - ``"chain"``, for one token per drafter pass (`SEEDPredHid`): every input token is
   known when its state is needed, and the previous prediction serves as h:
   z_0 = P(e(x_s), H[s - 1]), z_k = P(e(x_{s+k}), z_{k-1}).
-- ``"diffusion"`` and ``"jacobi"``, for a whole block in one drafter pass
-  (`SEEDDiffusionPredHid`, `SEEDJacobiPredHid`): the states are needed before any
-  token after the anchor is drafted, so all of them are predicted from the anchor,
-  and a learned vector p_k tells the offsets apart:
+- ``"diffusion"``, for a whole block in one drafter pass (`SEEDDiffusionPredHid`,
+  `SEEDJacobiPredHid`): the states are needed before any token after the anchor is
+  drafted, so all of them are predicted from the anchor, and a learned vector p_k
+  tells the offsets apart:
   z_k = W2 SiLU(W1 [RMSNorm(e(x_s)) ‖ RMSNorm(H[s - 1])] + p_k).
-  The two are the same predictor, trained in the same way: the drafters differ only
-  in their attention within a block (bidirectional or causal).
+- ``"jacobi"``, for Jacobi iterations on a whole block (`SEEDJacobiForcing`): every
+  position has an input token y_k in every drafter pass (y_0 = x_s, then the previous
+  draft, or noise in the first pass) and reads it, together with the anchor's state:
+  z_0 = P(e(x_s), H[s - 1], p_0), z_k = P(e(y_k), z_0, p_k) for k > 0, where
+  P(e, h, p) = W2 SiLU(W1 [RMSNorm(e) ‖ RMSNorm(h)] + p)
+  (`HiddenStatePredictor.block_states`).
+  Unlike in a chain, z_k does not depend on the tokens between the anchor and its own,
+  so all z_k (k > 0) are computed at once; those tokens reach position k through the
+  drafter's attention. The predictor is trained on the true tokens y_k = x_{s+k} only:
+  a noise token has no true state to regress. The drafter's training adds the noise.
 
 Training (`HiddenStatePredictorTraining`) is online: each batch runs through the
 frozen encoder, and the predictor regresses the encoder's own outputs with a
@@ -80,16 +88,26 @@ class HiddenStatePredictor(nn.Module):
     With ``num_offsets > 0`` (``choice`` "diffusion" or "jacobi") the predictor also
     has a vector ``p_k`` (``offset_embeds[k]``, initially zero) per block offset,
     added to ``W1``'s output, and every call must give the ``offsets``.
+
+    ``reads_tokens`` (``choice`` "jacobi") marks a predictor trained to read the input
+    token of every block position (`block_states`), not only the anchor. It changes no
+    computation here, but is kept in checkpoints, so that a drafter can refuse a
+    predictor trained for the other use: the weights have the same shapes.
     """
 
     def __init__(
-        self, hidden_size: int, constant_scales: bool = False, num_offsets: int = 0
+        self,
+        hidden_size: int,
+        constant_scales: bool = False,
+        num_offsets: int = 0,
+        reads_tokens: bool = False,
     ):
         super().__init__()
         self.hidden_size = hidden_size
         self.w1 = nn.Linear(2 * hidden_size, hidden_size, bias=False)
         self.w2 = nn.Linear(hidden_size, hidden_size, bias=False)
         self.register_buffer("input_scale", torch.ones(2) if constant_scales else None)
+        self.register_buffer("reads_tokens", torch.ones(()) if reads_tokens else None)
         self.num_offsets = num_offsets
         self.offset_embeds = (
             nn.Parameter(torch.zeros(num_offsets, hidden_size)) if num_offsets else None
@@ -137,6 +155,28 @@ class HiddenStatePredictor(nn.Module):
         inputs = torch.cat([token_embeds, context_hidden.expand_as(token_embeds)], dim=-1)
         return self.w2(nn.functional.silu(self._add_offsets(self.w1(inputs), offsets)))
 
+    def block_states(
+        self, token_embeds: torch.Tensor, context_hidden: torch.Tensor
+    ) -> torch.Tensor:
+        """States of a block whose n positions all have an input token, for
+        ``reads_tokens`` predictors: ``z_0 = P(e_0, h, p_0)`` for the anchor, then
+        ``z_k = P(e_k, z_0, p_k)`` for all k > 0 at once.
+
+        Args:
+            token_embeds: Embeddings of the block's input tokens, shape (..., n, d).
+            context_hidden: Encoder output ``h`` of the token before the anchor,
+                shape (..., d).
+
+        Returns:
+            Shape (..., n, d).
+        """
+        offsets = torch.arange(token_embeds.shape[-2], device=token_embeds.device)
+        anchor = self(
+            token_embeds[..., :1, :], context_hidden[..., None, :], offsets[:1]
+        )
+        others = self(token_embeds[..., 1:, :], anchor, offsets[1:])
+        return torch.cat([anchor, others], dim=-2)
+
     def forward_pairs(
         self,
         token_embeds: torch.Tensor,
@@ -178,22 +218,26 @@ def load_hidden_state_predictor(
     bash_scripts/train_hidden_state_predictor.sh (e.g.
     ``<run_dir>/checkpoints/best-rank0.pt``) or by `export_hidden_state_predictor`,
     with RMS-normalized inputs or (older checkpoints) constant input scales."""
-    checkpoint = torch.load(checkpoint_path, map_location=map_location, weights_only=False)
-    if "predictor" in checkpoint:  # exported
-        state = checkpoint["predictor"]
-    else:
-        state = checkpoint["state"]["model"] if "state" in checkpoint else checkpoint
-        prefix = "model.predictor."
-        state = {
-            k.removeprefix(prefix): v for k, v in state.items() if k.startswith(prefix)
-        }
+    state = _predictor_state(
+        torch.load(checkpoint_path, map_location=map_location, weights_only=False)
+    )
     predictor = HiddenStatePredictor(
         state["w2.weight"].shape[0],
         constant_scales="input_scale" in state,
         num_offsets=len(state["offset_embeds"]) if "offset_embeds" in state else 0,
+        reads_tokens="reads_tokens" in state,
     )
     predictor.load_state_dict(state)
     return predictor
+
+
+def _predictor_state(checkpoint: dict) -> dict[str, torch.Tensor]:
+    """The predictor's weights in a loaded training checkpoint or exported file."""
+    if "predictor" in checkpoint:  # exported
+        return checkpoint["predictor"]
+    state = checkpoint["state"]["model"] if "state" in checkpoint else checkpoint
+    prefix = "model.predictor."
+    return {k.removeprefix(prefix): v for k, v in state.items() if k.startswith(prefix)}
 
 
 def hidden_state_predictor_config(checkpoint_path: str) -> dict | None:
@@ -204,7 +248,9 @@ def hidden_state_predictor_config(checkpoint_path: str) -> dict | None:
 
     Runs from before ``choice`` had two switches, ``chain`` and ``diffusion``. With
     both off, every state was predicted from its own token and the true H[s - 1];
-    this can no longer be trained, and is reported as ``choice="unchained"``."""
+    this can no longer be trained, and is reported as ``choice="unchained"``. Later,
+    until its predictor read the block's tokens, ``choice="jacobi"`` trained the same
+    predictor as ``"diffusion"``, and is reported as that."""
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     if "predictor" in checkpoint:
         config = checkpoint.get("config")
@@ -220,6 +266,12 @@ def hidden_state_predictor_config(checkpoint_path: str) -> dict | None:
         config["choice"] = (
             "chain" if chain else "diffusion" if diffusion else "unchained"
         )
+    if (
+        config is not None
+        and config["choice"] == "jacobi"
+        and "reads_tokens" not in _predictor_state(checkpoint)
+    ):
+        config["choice"] = "diffusion"
     return config
 
 
@@ -301,9 +353,12 @@ class HiddenStatePredictorTraining(nn.Module):
 
     - ``choice="chain"``: z_0 = P(e_s, H[s - 1]), z_k = P(e_{s+k}, z_{k-1}); the loss
       backpropagates through the whole chain (`_chain_loss`).
-    - ``choice="diffusion"`` or ``"jacobi"``: z_k = P(e_s, H[s - 1], k) (`_block_loss`).
+    - ``choice="diffusion"``: z_k = P(e_s, H[s - 1], p_k) (`_block_loss`).
+    - ``choice="jacobi"``: z_0 = P(e_s, H[s - 1], p_0), z_k = P(e_{s+k}, z_0, p_k); the
+      loss of z_k also trains the z_0 it reads (`_token_loss`).
 
-    The two losses are not comparable: only the chain sees the tokens x_{s+k}.
+    The losses are not comparable: z_k is predicted from the tokens x_s, ..., x_{s+k}
+    (chain), from x_s (diffusion), or from x_s and x_{s+k} (jacobi).
 
     The encoder is kept out of the module tree: it is never trained, never
     saved in checkpoints (which hold only the predictor), and is moved to the
@@ -351,6 +406,7 @@ class HiddenStatePredictorTraining(nn.Module):
         self.predictor = HiddenStatePredictor(
             self.encoder.embed_tokens.weight.shape[1],
             num_offsets=0 if choice == "chain" else block_size,
+            reads_tokens=choice == "jacobi",
         )
 
     def forward(
@@ -387,7 +443,63 @@ class HiddenStatePredictorTraining(nn.Module):
         )[:, 1:].bool()
         if self.choice == "chain":
             return self._chain_loss(embeds, hidden, loss_positions)
+        if self.choice == "jacobi":
+            return self._token_loss(embeds, hidden, loss_positions)
         return self._block_loss(embeds, hidden, loss_positions)
+
+    def _pair_loss(
+        self, prediction: torch.Tensor, truth: torch.Tensor
+    ) -> HiddenStatePredictorOutput:
+        """Mean loss of predicted states, shape (num_pairs, d)."""
+        prediction, truth = prediction.float(), truth.float()
+        loss = nn.functional.smooth_l1_loss(prediction, truth, beta=self.smooth_l1_beta)
+        relative_error = None
+        if not self.training:
+            relative_error = (
+                (prediction - truth).norm(dim=-1) / truth.norm(dim=-1)
+            ).mean()
+        return HiddenStatePredictorOutput(loss=loss, relative_error=relative_error)
+
+    def _empty_loss(self) -> HiddenStatePredictorOutput:
+        """Zero, for a batch with nothing to train on; keeps the graph for DDP."""
+        zero = sum(p.sum() for p in self.predictor.parameters()) * 0.0
+        return HiddenStatePredictorOutput(
+            loss=zero, relative_error=None if self.training else zero.detach()
+        )
+
+    def _token_loss(
+        self,
+        embeds: torch.Tensor,
+        hidden: torch.Tensor,
+        loss_positions: torch.BoolTensor,
+    ) -> HiddenStatePredictorOutput:
+        """Loss of `HiddenStatePredictor.block_states` for the block of true tokens at
+        every block start, over the (block start, offset) pairs of `_block_loss`."""
+        rows, positions, offsets = block_pairs(loss_positions, self.block_size)
+        if rows.numel() == 0:
+            return self._empty_loss()
+        # The anchor state z_0 of the block starting at each position. Position 0
+        # starts no block (see `block_pairs`); its entry only keeps the indices aligned.
+        anchors = self.predictor(
+            embeds, hidden.roll(1, dims=1), offsets=offsets.new_zeros(1)
+        )
+        flat_embeds = embeds.reshape(-1, embeds.shape[-1])
+        flat_anchors = anchors.reshape(-1, anchors.shape[-1])
+        flat_hidden = hidden.reshape(-1, hidden.shape[-1])
+        token_index = rows * hidden.shape[1] + positions
+        is_anchor = offsets == 0
+        anchor_pairs, other_pairs = token_index[is_anchor], token_index[~is_anchor]
+        others = self.predictor.forward_pairs(
+            flat_embeds,
+            flat_anchors,
+            token_index=other_pairs,
+            context_index=other_pairs - offsets[~is_anchor],
+            offsets=offsets[~is_anchor],
+        )
+        return self._pair_loss(
+            torch.cat([flat_anchors[anchor_pairs].to(others.dtype), others]),
+            flat_hidden[torch.cat([anchor_pairs, other_pairs])],
+        )
 
     def _block_loss(
         self,
@@ -397,11 +509,8 @@ class HiddenStatePredictorTraining(nn.Module):
     ) -> HiddenStatePredictorOutput:
         """Loss of the states predicted at once from each block's anchor."""
         rows, positions, offsets = block_pairs(loss_positions, self.block_size)
-        if rows.numel() == 0:  # nothing to train on; keeps the graph for DDP
-            zero = sum(p.sum() for p in self.predictor.parameters()) * 0.0
-            return HiddenStatePredictorOutput(
-                loss=zero, relative_error=None if self.training else zero.detach()
-            )
+        if rows.numel() == 0:
+            return self._empty_loss()
         seq_len = hidden.shape[1]
         flat_hidden = hidden.reshape(-1, hidden.shape[-1])
         token_index = rows * seq_len + positions
@@ -412,15 +521,8 @@ class HiddenStatePredictorTraining(nn.Module):
             token_index=anchor_index,
             context_index=anchor_index - 1,
             offsets=offsets,
-        ).float()
-        truth = flat_hidden[token_index].float()
-        loss = nn.functional.smooth_l1_loss(prediction, truth, beta=self.smooth_l1_beta)
-        relative_error = None
-        if not self.training:
-            relative_error = (
-                (prediction - truth).norm(dim=-1) / truth.norm(dim=-1)
-            ).mean()
-        return HiddenStatePredictorOutput(loss=loss, relative_error=relative_error)
+        )
+        return self._pair_loss(prediction, flat_hidden[token_index])
 
     def _chain_loss(
         self,
@@ -449,11 +551,8 @@ class HiddenStatePredictorTraining(nn.Module):
                 error_sum = error_sum + (
                     (prediction - truth).norm(dim=-1) / truth.norm(dim=-1)
                 ).sum()
-        if count == 0:  # nothing to train on; keeps the graph for DDP
-            zero = sum(p.sum() for p in self.predictor.parameters()) * 0.0
-            return HiddenStatePredictorOutput(
-                loss=zero, relative_error=None if self.training else zero.detach()
-            )
+        if count == 0:
+            return self._empty_loss()
         loss = loss_sum / (count * hidden.shape[-1])
         relative_error = None if self.training else error_sum / count
         return HiddenStatePredictorOutput(loss=loss, relative_error=relative_error)

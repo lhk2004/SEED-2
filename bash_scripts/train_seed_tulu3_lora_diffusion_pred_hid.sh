@@ -9,10 +9,10 @@
 # once, before the drafter's single pass. Everything else (LoRA drafter, loss decay,
 # data, hyperparameters) is as in train_seed_tulu3_lora_diffusion.sh.
 #
-# The predictor must be pretrained with CHOICE=diffusion (or jacobi, the same
-# predictor) for the same target and N_DECODER_LAYERS, and a BLOCK_SIZE at least as large:
+# The predictor must be pretrained with CHOICE=diffusion for the same target and
+# N_DECODER_LAYERS, and a BLOCK_SIZE at least as large:
 #   CHOICE=diffusion CUDA_VISIBLE_DEVICES=0,1,2,3 bash bash_scripts/train_hidden_state_predictor.sh
-# CHOICE=chain predictors are refused (they need the tokens being drafted).
+# CHOICE=chain and jacobi predictors are refused (they need the tokens being drafted).
 # PREDICTOR_CKPT is its run directory (then checkpoints/best-rank0.pt is used) or a
 # checkpoint file. Its weights are copied into the run directory (predictor.pt) when
 # a run starts, so later changes to PREDICTOR_CKPT do not affect the run, its
@@ -44,7 +44,7 @@ DISTILL_FILE_STEM=${DISTILL_FILE_STEM:-tulu3_qwen3_4b}
 DISTILL_RAW_FILE=${DISTILL_RAW_FILE:-${DISTILL_DATA_ROOT}/${DISTILL_FILE_STEM}.jsonl}
 DISTILL_TOKENIZER_NAME_OR_PATH=${DISTILL_TOKENIZER_NAME_OR_PATH:-Qwen/Qwen3-4B}
 OUTPUT_ROOT=${OUTPUT_ROOT:-/data/shared_data/hankun/outputs}
-PREDICTOR_CKPT=${PREDICTOR_CKPT:-}  # required for a new run: a CHOICE=diffusion (or jacobi) predictor (run directory or checkpoint)
+PREDICTOR_CKPT=${PREDICTOR_CKPT:-}  # required for a new run: a CHOICE=diffusion predictor (run directory or checkpoint)
 TRAIN_PREDICTOR=${TRAIN_PREDICTOR:-1}  # 1: train the predictor with the LoRA weights. 0: keep it frozen
 BLOCK_SIZE=${BLOCK_SIZE:-16}  # positions per block (drafts BLOCK_SIZE tokens); at most the predictor's
 N_DECODER_LAYERS=${N_DECODER_LAYERS:-2}  # must equal the predictor's
@@ -88,7 +88,7 @@ if [[ -d "${PREDICTOR_CKPT}" ]]; then
 fi
 # A resumed run (RUN_NAME of an existing one) uses its own copy.
 if [[ ! -f "${PREDICTOR_CKPT}" && ! -f "${OUTPUT_ROOT}/${RUN_NAME:-}/predictor.pt" ]]; then
-  echo "PREDICTOR_CKPT not found: '${PREDICTOR_CKPT}'. Set it to a predictor trained with CHOICE=diffusion or jacobi (bash_scripts/train_hidden_state_predictor.sh)." >&2
+  echo "PREDICTOR_CKPT not found: '${PREDICTOR_CKPT}'. Set it to a predictor trained with CHOICE=diffusion (bash_scripts/train_hidden_state_predictor.sh)." >&2
   exit 1
 fi
 
@@ -171,10 +171,10 @@ if config["pretrained_model_name_or_path"] != model or config["num_draft_layers"
         f"Predictor {source} is for {config['pretrained_model_name_or_path']} with "
         f"num_draft_layers={config['num_draft_layers']}, not {model} with {num_layers}."
     )
-if config["choice"] not in ("diffusion", "jacobi"):
+if config["choice"] != "diffusion":
     raise SystemExit(
         f"Predictor {source} was trained with CHOICE={config['choice']}, not for one-pass "
-        "drafting; train one with CHOICE=diffusion or jacobi "
+        "drafting; train one with CHOICE=diffusion "
         "(bash_scripts/train_hidden_state_predictor.sh)."
     )
 if config["block_size"] < int(block_size):

@@ -16,15 +16,24 @@
 #       z_0 = P(e(x_s), H[s - 1]),  z_k = P(e(x_{s+k}), z_{k-1})
 #     for train_seed_tulu3_lora_pred_hid.sh. The loss backpropagates through the chain.
 #
-#   CHOICE=diffusion or CHOICE=jacobi, the whole block in one drafter pass:
-#       z_k = W2 SiLU(W1 [RMSNorm(e(x_s)) || RMSNorm(H[s - 1])] + p_k)
-#     for train_seed_tulu3_lora_diffusion_pred_hid.sh and
+#   CHOICE=diffusion, the whole block in one drafter pass:
+#       z_k = P(e(x_s), H[s - 1], p_k) = W2 SiLU(W1 [RMSNorm(e(x_s)) || RMSNorm(H[s - 1])] + p_k)
+#     for train_seed_tulu3_lora_diffusion_pred_hid.sh (also with _self_refine) and
 #     train_seed_tulu3_lora_jacobi_pred_hid.sh. The tokens after x_s are not drafted yet
 #     when the states are needed, so all states come from x_s, with a learned vector
-#     p_k per offset. The two choices train the same predictor (only the run name
-#     differs) and both drafters accept either, so one run serves both.
+#     p_k per offset.
 #
-# The loss of chain, which sees the tokens x_{s+k}, is not comparable with the others'.
+#   CHOICE=jacobi, repeated drafter passes over the whole block:
+#       z_0 = P(e(x_s), H[s - 1], p_0),  z_k = P(e(x_{s+k}), z_0, p_k) for k > 0
+#     for train_seed_tulu3_lora_jacobi_pred_hid_self_refine.sh. There every position has
+#     an input token in every pass, and the predictor reads it. Unlike in a chain, all
+#     z_k (k > 0) are computed at once. This stage uses only true tokens: the noise tokens
+#     of JetSpec++'s training have no true state to regress, and are added when the
+#     drafter is trained (together with this predictor, by default).
+#     Until December 28, 2026, CHOICE=jacobi trained the CHOICE=diffusion predictor;
+#     checkpoints from then are recognized and used as such.
+#
+# The losses of different choices are not comparable: they see different tokens.
 #
 # Usage (any GPU count; BATCH_SIZE must be divisible by it):
 #   CHOICE=jacobi CUDA_VISIBLE_DEVICES=0,1,2,3 bash bash_scripts/train_hidden_state_predictor.sh
@@ -32,8 +41,7 @@
 # MODEL_NAME_OR_PATH=Qwen/Qwen3-8B or N_DECODER_LAYERS=2; extra arguments are passed
 # to Hydra. Rerunning with the same RUN_NAME resumes from the run's latest checkpoint.
 # INIT_CKPT=<run_dir>/checkpoints/best-rank0.pt starts from the weights of another
-# predictor of the same CHOICE (diffusion and jacobi are interchangeable, and need the
-# same BLOCK_SIZE).
+# predictor of the same CHOICE (and, for diffusion and jacobi, the same BLOCK_SIZE).
 # Speed with one L40S: ~10 sequences/s for Qwen3-8B (encoder = first 31 layers),
 # ~17 for Qwen3-4B.
 set -eo pipefail

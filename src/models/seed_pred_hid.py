@@ -100,7 +100,7 @@ class SEEDPredHid(SEED):
         uses it. ``config``: its training run's model config, if known."""
         if self.predictor.num_offsets:
             raise ValueError(
-                "The predictor was trained for one-pass drafting (CHOICE=diffusion "
+                "The predictor was trained for drafting whole blocks (CHOICE=diffusion "
                 "or jacobi); SEEDPredHid needs one trained with CHOICE=chain."
             )
         if config is not None and config["choice"] != "chain":
@@ -150,18 +150,20 @@ class SEEDPredHid(SEED):
         finally:
             self._encoder_states = None
 
-    def _block_inputs_embeds(self, input_ids: torch.LongTensor, start: int) -> torch.Tensor:
+    def _block_inputs_embeds(
+        self, drafter_ids: torch.LongTensor, start: int
+    ) -> torch.Tensor:
         """Drafter input states at positions ``start``, ``start + 1``, ... in
         `_block_logits`: a predictor chain in each block. The block starting at
         position s begins from the encoder output at s - 1 (zeros for s = 0)."""
-        embeds = super()._block_inputs_embeds(input_ids, start)
+        embeds = super()._block_inputs_embeds(drafter_ids, start)
         batch_size, length, hidden_size = embeds.shape
         num_blocks = -(-length // self.block_size)
         embeds = nn.functional.pad(
             embeds, (0, 0, 0, num_blocks * self.block_size - length)
         ).view(batch_size, num_blocks, self.block_size, hidden_size)
         block_starts = start + self.block_size * torch.arange(
-            num_blocks, device=input_ids.device
+            num_blocks, device=drafter_ids.device
         )
         context = self._encoder_states[:, (block_starts - 1).clamp_min(0)]
         context = torch.where(block_starts[None, :, None] > 0, context, 0.0)

@@ -17,9 +17,12 @@ With ``num_steps`` > 1 the drafter then revises its own draft, reading the draft
 tokens as predicted states (`src/models/seed_diffusion_pred_hid.py`). This is Jacobi
 decoding of the drafter: a position reads the previous draft only up to its own input
 token, and each run makes at least one more draft token final, from the first on.
+`SEEDJacobiForcing` (src/models/seed_jacobi_forcing.py) is trained for these iterations
+in another way, on blocks with a random clean prefix, and is what
+bash_scripts/train_seed_tulu3_lora_jacobi_pred_hid_self_refine.sh trains now.
 
 `SEEDDiffusionPredHid` differs only in the attention within a block, which is
-bidirectional there. Both take predictors trained with CHOICE=diffusion or jacobi.
+bidirectional there. Both take predictors trained with CHOICE=diffusion.
 """
 
 from src.models.seed_diffusion_pred_hid import SEEDDiffusionPredHid

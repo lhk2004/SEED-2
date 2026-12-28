@@ -225,9 +225,8 @@ class SEED(nn.Module):
         attention_mask: torch.LongTensor | None = None,
         context_mask: torch.LongTensor | None = None,
     ) -> LMOutput:
-        """Next-token loss of the drafter, given the target's KV cache (the mean over
-        its ``num_steps`` drafts of every block). In evaluation mode, also the draft
-        tokens the target accepts (`_greedy_rounds`).
+        """Loss of the drafter (`_loss`), given the target's KV cache. In evaluation
+        mode, also the draft tokens the target accepts (`_greedy_rounds`).
 
         Trailing padding (examples are padded to ``max_seq_length``) is cut off
         first, which only saves time; the logits cover the remaining positions."""
@@ -265,19 +264,56 @@ class SEED(nn.Module):
                 use_cache=True,
             )
         past_key_values = target_output.past_key_values
-        step_logits = self._block_step_logits(
+        step_logits = self._loss_step_logits(
             input_ids, attention_mask, past_key_values
         )
-
-        targets = input_ids[:, 1:]
         mask = loss_mask(
             attention_mask,
             context_mask,
             include_context=self.training and self.train_on_context,
         )[:, 1:]
+        loss = self._loss(
+            step_logits, input_ids, mask, target_output.last_hidden_state
+        )
+        accepted_tokens = None
+        if not self.training:
+            accepted_tokens = self._greedy_rounds(
+                input_ids,
+                attention_mask,
+                context_mask,
+                past_key_values,
+                target_output.last_hidden_state,
+            )
+        return LMOutput(
+            loss=loss, logits=step_logits[-1], accepted_tokens=accepted_tokens
+        )
+
+    def _loss_step_logits(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: torch.LongTensor,
+        past_key_values: DynamicCache,
+    ) -> list[torch.Tensor]:
+        """Drafter logits that the loss is computed from: those of drafting every
+        block as in decoding (`_block_step_logits`)."""
+        return self._block_step_logits(input_ids, attention_mask, past_key_values)
+
+    def _loss(
+        self,
+        step_logits: list[torch.Tensor],
+        input_ids: torch.LongTensor,
+        mask: torch.LongTensor,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        """Cross-entropy with the true next tokens, averaged over ``step_logits``.
+
+        ``mask`` (batch, seq_len - 1) marks the positions whose next token is
+        trained; ``hidden_states`` are the target's last ones for ``input_ids``.
+        """
+        targets = input_ids[:, 1:]
         flat_mask = mask.contiguous().view(-1).bool()
         flat_targets = targets.contiguous().view(-1)[flat_mask]
-        weights = self._loss_weights(seq_len - 1, input_ids.device)
+        weights = self._loss_weights(targets.shape[1], input_ids.device)
         if weights is not None:
             flat_weights = weights.expand_as(mask).reshape(-1)[flat_mask]
         losses = []
@@ -293,19 +329,7 @@ class SEED(nn.Module):
                     flat_logits, flat_targets, reduction="none"
                 )
                 losses.append((flat_weights * token_losses).sum() / flat_weights.sum())
-        loss = sum(losses) / len(losses)
-        accepted_tokens = None
-        if not self.training:
-            accepted_tokens = self._greedy_rounds(
-                input_ids,
-                attention_mask,
-                context_mask,
-                past_key_values,
-                target_output.last_hidden_state,
-            )
-        return LMOutput(
-            loss=loss, logits=step_logits[-1], accepted_tokens=accepted_tokens
-        )
+        return sum(losses) / len(losses)
 
     def _block_step_logits(
         self,
@@ -348,7 +372,9 @@ class SEED(nn.Module):
             & drafter_tokens[..., None]
         )[:, None, ...]
         if inputs_embeds is None:
-            inputs_embeds = self._block_inputs_embeds(input_ids, start)
+            inputs_embeds = self._block_inputs_embeds(
+                self._drafter_input_ids(input_ids, start), start
+            )
         return self.drafter(
             inputs_embeds,
             attention_mask=additive_mask(drafter_mask, torch.float),
@@ -422,13 +448,11 @@ class SEED(nn.Module):
         return tuple(step_rounds)
 
     def _block_inputs_embeds(
-        self, input_ids: torch.LongTensor, start: int
+        self, drafter_ids: torch.LongTensor, start: int
     ) -> torch.Tensor:
         """Drafter input states at positions ``start``, ``start + 1``, ... in
-        `_block_logits`: the embeddings of `_drafter_input_ids`."""
-        return self.target.model.embed_tokens(
-            self._drafter_input_ids(input_ids[:, start:])
-        )
+        `_block_logits`: the embeddings of its input tokens ``drafter_ids`` there."""
+        return self.target.model.embed_tokens(drafter_ids)
 
     def _draft_inputs_embeds(
         self, input_ids: torch.LongTensor, past_key_values: DynamicCache
@@ -437,10 +461,13 @@ class SEED(nn.Module):
         `_draft_logits`: their embeddings."""
         return self.target.model.embed_tokens(input_ids)
 
-    def _drafter_input_ids(self, input_ids: torch.LongTensor) -> torch.LongTensor:
-        """Tokens the drafter embeds during training (the target and the loss
+    def _drafter_input_ids(
+        self, input_ids: torch.LongTensor, start: int
+    ) -> torch.LongTensor:
+        """Tokens the drafter reads at positions ``start``, ``start + 1``, ... of the
+        sequences ``input_ids``, in blocks from ``start`` on (the target and the loss
         always see ``input_ids``). SEED's drafter sees every token."""
-        return input_ids
+        return input_ids[:, start:]
 
     def _drafter_token_mask(self, attention_mask: torch.LongTensor) -> torch.LongTensor:
         """Drafter positions that attend and are attended to during training

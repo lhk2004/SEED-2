@@ -11,11 +11,11 @@ at once, and the drafter reads these estimates in place of the embeddings:
     k = 0, ..., block_size - 1.
 
 The tokens at k > 0 are what the block is about to draft, so the predictor cannot
-read them: one that reads each position's own token (CHOICE=chain of
+read them: one that reads each position's own token (CHOICE=chain or jacobi of
 bash_scripts/train_hidden_state_predictor.sh) would get e([MASK]), which it never
-saw in training. The predictor must therefore be trained with CHOICE=diffusion (or
-jacobi, the same predictor), where z_k depends on the anchor and on the offset k
-(through the learned p_k). The [MASK] embedding is not used at all.
+saw in training. The predictor must therefore be trained with CHOICE=diffusion, where
+z_k depends on the anchor and on the offset k (through the learned p_k). The [MASK]
+embedding is not used at all.
 
 Self-refinement (``num_steps`` > 1): the drafter runs ``num_steps`` times on a block
 before the target verifies it, and each run after the first revises the draft of the
@@ -71,13 +71,17 @@ class SEEDDiffusionPredHid(SEEDPredHid, SEEDDiffusion):
 
     def _check_predictor_mode(self, config: dict | None) -> None:
         num_offsets = self.predictor.num_offsets
-        if num_offsets == 0:
+        if num_offsets == 0 or self.predictor.reads_tokens is not None:
             raise ValueError(
-                "The predictor reads each input token's embedding, but a one-pass "
-                "drafter needs a block's states before its tokens are drafted; train "
-                "the predictor with CHOICE=diffusion or jacobi "
+                "The predictor reads each input token's embedding, but this drafter "
+                "needs a block's states before its tokens are drafted; train the "
+                "predictor with CHOICE=diffusion "
                 "(bash_scripts/train_hidden_state_predictor.sh)."
             )
+        self._check_num_offsets()
+
+    def _check_num_offsets(self) -> None:
+        num_offsets = self.predictor.num_offsets
         if num_offsets < self.block_size:
             raise ValueError(
                 f"The predictor was trained for blocks of {num_offsets} positions, "
@@ -147,7 +151,9 @@ class SEEDDiffusionPredHid(SEEDPredHid, SEEDDiffusion):
         past_key_values: DynamicCache,
         start: int = 0,
     ) -> list[torch.Tensor]:
-        states = self._block_inputs_embeds(input_ids, start)
+        states = self._block_inputs_embeds(
+            self._drafter_input_ids(input_ids, start), start
+        )
         step_logits = []
         for step in range(self.num_steps):
             if step > 0:

@@ -1,47 +1,58 @@
 #!/bin/bash
 # bash_scripts/train_seed_tulu3_lora_jacobi_pred_hid.sh with self-refinement: the drafter
-# runs NUM_STEPS times on every block and learns to correct its own draft
-# (src/models/seed_diffusion_pred_hid.py).
+# runs NUM_STEPS times on a block, each time reading the draft of the time before. It is
+# trained for this by Jacobi forcing, as in JetSpec++ (arXiv:2610.19792, Section 4.3 and
+# Appendix E; src/models/seed_jacobi_forcing.py).
 #
-#   NUM_STEPS=1  draft the block once: exactly train_seed_tulu3_lora_jacobi_pred_hid.sh.
-#   NUM_STEPS=2  (default) draft it, then revise the draft once; 3, 4, ...: more revisions.
+# Training makes one drafter pass per step, over blocks that look like a half-finished
+# draft: the anchor A (last verified token), m true tokens, then noise tokens r_i:
+#     m = 0:   A  r1 r2 r3 ...
+#     m = 1:   A  B  r2 r3 ...
+#     m = 2:   A  B  C  r3 ...
+#   - m is drawn per block: 0 with probability FULLY_NOISED_PROB (0.25), else uniform on
+#     1, ..., BLOCK_SIZE - 1.
+#   - r_i copies the token at a uniformly random position of the sequence up to the anchor.
+#   - The loss is the forward KL divergence from the target's next-token distribution at
+#     every position of the response, all with the same weight (LOSS_DECAY_GAMMA=null).
 #
-# Step 1 reads the states z_0, ..., z_(BLOCK_SIZE-1) that the hidden-state predictor gives
-# for the block before any of its tokens is known. Every later step reads the tokens
-# d_1, d_2, ... drafted by the step before, also through the predictor, never as raw
-# embeddings:
-#   z_k <- W2 SiLU(W1 [RMSNorm(e(d_k)) || RMSNorm(z_(k-1))] + p_0),  k = 1, ..., BLOCK_SIZE - 1,
-# all k at once, with z_(k-1) from the step before (z_0, the last verified token's, stays).
-# In a revision, a position reads the old draft only up to its own input token (causal
-# attention), so it predicts the next token again rather than editing its old guess, and
-# NUM_STEPS=s makes at least the first s draft tokens those the drafter would give one
-# token at a time.
+# In decoding, the first pass reads the anchor and noise tokens, and every later pass the
+# draft of the pass before. Attention within a block is causal in all passes.
 #
-# Training runs the same steps on every block. Each step predicts the true next tokens
-# from the previous step's own (greedy) draft; the loss is the mean over the steps. There
-# are no new parameters: all steps share the LoRA weights and the predictor.
+# The drafter reads each input token y_k through the hidden-state predictor, never as a
+# raw embedding:
+#   z_0 = P(e(A), h, p_0),  z_k = P(e(y_k), z_0, p_k),  k = 1, ..., BLOCK_SIZE - 1, where
+#   P(e, h, p) = W2 SiLU(W1 [RMSNorm(e) || RMSNorm(h)] + p),
+# h is the target's layer-(L - N) state of the token before the anchor, and p_k a learned
+# vector per offset.
+#
+# NUM_STEPS=1 drafts once, 2 (default) also revises that draft once, ... It does not
+# affect training, only the evaluations during the run and the default of the MATH-500
+# script, so one run can be evaluated with any NUM_STEPS.
 #
 # W&B: eval/AcceptedTokensPerPass is for the last draft (the one that is verified),
 # eval/AcceptedTokensStep1, ... for the drafts before it, so their difference is what
-# the revisions add. eval/loss and train/loss are means over the steps, so do not
-# compare them between different NUM_STEPS.
+# the revisions add. The losses are KL divergences on the training blocks above; do not
+# compare them with the cross-entropy losses of the other scripts.
 #
-# The predictor is the one for NUM_STEPS=1: pretrained with CHOICE=jacobi (or diffusion, the
-# same predictor) for the same target and N_DECODER_LAYERS, and a BLOCK_SIZE at least as large:
+# The predictor must be pretrained with CHOICE=jacobi, for the same target and
+# N_DECODER_LAYERS, and a BLOCK_SIZE at least as large:
 #   CHOICE=jacobi CUDA_VISIBLE_DEVICES=0,1,2,3 bash bash_scripts/train_hidden_state_predictor.sh
+# CHOICE=diffusion predictors (and CHOICE=jacobi ones from before December 28, 2026, which
+# are the same) are refused: they do not read the tokens after the anchor.
 # PREDICTOR_CKPT is its run directory (then checkpoints/best-rank0.pt is used) or a
 # checkpoint file; it is copied into the run directory (predictor.pt) when a run starts.
 # TRAIN_PREDICTOR=1 (default) trains it together with the LoRA weights, 0 keeps it frozen.
-# Keep 1 for NUM_STEPS > 1: in its own training the predictor never read predicted states
-# z_(k-1), as it does in a revision.
+# Keep 1: in its own training the predictor never read noise tokens.
 #
 # Usage (any GPU count; BATCH_SIZE must be divisible by it):
-#   NUM_STEPS=2 PREDICTOR_CKPT=<predictor run_dir> CUDA_VISIBLE_DEVICES=2 \
+#   PREDICTOR_CKPT=<predictor run_dir> CUDA_VISIBLE_DEVICES=2 \
 #     bash bash_scripts/train_seed_tulu3_lora_jacobi_pred_hid_self_refine.sh
 # Override any variable below from the environment; extra arguments go to Hydra.
-# Rerunning with the same RUN_NAME (and NUM_STEPS) resumes from the run's latest checkpoint.
-# Evaluate on MATH-500 with the script for NUM_STEPS=1, which uses the run's NUM_STEPS
-# (or the one it is given):
+# Rerunning with the same RUN_NAME resumes from the run's latest checkpoint. Runs that
+# this script started when it still trained on the drafter's own drafts (_refine<N>_ in
+# their names) must be resumed with
+#   RUN_NAME=<run> bash bash_scripts/train_seed_tulu3_lora_jacobi_pred_hid.sh model.num_steps=<N>
+# Evaluate on MATH-500 with
 #   MODEL_PATH=<run_dir> bash bash_scripts/evaluate_math500_lora_jacobi_pred_hid.sh
 set -eo pipefail
 
@@ -58,9 +69,9 @@ DISTILL_FILE_STEM=${DISTILL_FILE_STEM:-tulu3_qwen3_4b}
 DISTILL_RAW_FILE=${DISTILL_RAW_FILE:-${DISTILL_DATA_ROOT}/${DISTILL_FILE_STEM}.jsonl}
 DISTILL_TOKENIZER_NAME_OR_PATH=${DISTILL_TOKENIZER_NAME_OR_PATH:-Qwen/Qwen3-4B}
 OUTPUT_ROOT=${OUTPUT_ROOT:-/data/shared_data/hankun/outputs}
-PREDICTOR_CKPT=${PREDICTOR_CKPT:-}  # required for a new run: a CHOICE=jacobi (or diffusion) predictor (run directory or checkpoint)
+PREDICTOR_CKPT=${PREDICTOR_CKPT:-}  # required for a new run: a CHOICE=jacobi predictor (run directory or checkpoint)
 TRAIN_PREDICTOR=${TRAIN_PREDICTOR:-1}  # 1: train the predictor with the LoRA weights. 0: keep it frozen
-NUM_STEPS=${NUM_STEPS:-2}  # drafter passes per block: 1 = no refinement, 2 = one revision, ...
+NUM_STEPS=${NUM_STEPS:-2}  # drafter passes per block in evaluation: 1 = no refinement, 2 = one revision, ...
 BLOCK_SIZE=${BLOCK_SIZE:-16}  # positions per block (drafts BLOCK_SIZE tokens); at most the predictor's
 N_DECODER_LAYERS=${N_DECODER_LAYERS:-2}  # must equal the predictor's
 LORA_RANK=${LORA_RANK:-512}
@@ -78,20 +89,10 @@ EVAL_INTERVAL=${EVAL_INTERVAL:-1000ba}
 # Sequences per evaluation: the first EVAL_SEQS of the eval split, or -1 for
 # all 8,946.
 EVAL_SEQS=${EVAL_SEQS:-512}
-# DFlash loss decay: draft token k of a block gets weight exp(-(k-1)/gamma) (null = uniform).
-# DFlash (App. A.1) uses gamma 7/5/4 for its blocks of 16/10/8, which draft 15/9/7 tokens;
-# a block here drafts BLOCK_SIZE tokens, so either reading of "block size" gives the same gamma.
-if [[ -z "${LOSS_DECAY_GAMMA:-}" ]]; then
-  case "${BLOCK_SIZE}" in
-    7|8) LOSS_DECAY_GAMMA=4 ;;
-    9|10) LOSS_DECAY_GAMMA=5 ;;
-    15|16) LOSS_DECAY_GAMMA=7 ;;
-    *)
-      echo "No DFlash gamma for BLOCK_SIZE=${BLOCK_SIZE}; set LOSS_DECAY_GAMMA (or null)." >&2
-      exit 1
-      ;;
-  esac
-fi
+FULLY_NOISED_PROB=${FULLY_NOISED_PROB:-0.25}  # probability that a training block has no clean token after its anchor
+# Loss decay: draft token k of a block gets weight exp(-(k-1)/gamma). null = uniform, as in JetSpec++
+# (the one-pass scripts use DFlash's gamma, 7 for blocks of 16).
+LOSS_DECAY_GAMMA=${LOSS_DECAY_GAMMA:-null}
 
 case "${TRAIN_PREDICTOR}" in
   1) TRAIN_PREDICTOR_ARG=true; MODE_TAG="_joint" ;;
@@ -102,15 +103,13 @@ if [[ ! "${NUM_STEPS}" =~ ^[1-9][0-9]*$ ]]; then
   echo "NUM_STEPS must be a positive integer." >&2
   exit 1
 fi
-if (( NUM_STEPS > 1 )); then
-  MODE_TAG="${MODE_TAG}_refine${NUM_STEPS}"
-fi
+MODE_TAG="${MODE_TAG}_forcing${FULLY_NOISED_PROB}"
 if [[ -d "${PREDICTOR_CKPT}" ]]; then
   PREDICTOR_CKPT="${PREDICTOR_CKPT}/checkpoints/best-rank0.pt"
 fi
 # A resumed run (RUN_NAME of an existing one) uses its own copy.
 if [[ ! -f "${PREDICTOR_CKPT}" && ! -f "${OUTPUT_ROOT}/${RUN_NAME:-}/predictor.pt" ]]; then
-  echo "PREDICTOR_CKPT not found: '${PREDICTOR_CKPT}'. Set it to a predictor trained with CHOICE=jacobi or diffusion (bash_scripts/train_hidden_state_predictor.sh)." >&2
+  echo "PREDICTOR_CKPT not found: '${PREDICTOR_CKPT}'. Set it to a predictor trained with CHOICE=jacobi (bash_scripts/train_hidden_state_predictor.sh)." >&2
   exit 1
 fi
 
@@ -177,6 +176,10 @@ fi
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
 RUN_NAME=${RUN_NAME:-tulu3_${MAX_SEQ_LEN}_seed_lora_jacobi_predhid${MODE_TAG}_block${BLOCK_SIZE}_${MODEL_TAG}_dec${N_DECODER_LAYERS}_rank${LORA_RANK}_gamma${LOSS_DECAY_GAMMA}_lr${LR}_bsz${BATCH_SIZE}_${TIMESTAMP}}
 RUN_DIR="${OUTPUT_ROOT}/${RUN_NAME}"
+if [[ -f "${RUN_DIR}/config.yaml" ]] && ! grep -q "_target_: src.models.seed_jacobi_forcing.SEEDJacobiForcing$" "${RUN_DIR}/config.yaml"; then
+  echo "${RUN_DIR} is a run of another kind of drafter; this script cannot resume it (see the top of this script)." >&2
+  exit 1
+fi
 mkdir -p "${RUN_DIR}"
 
 # The run's own copy of the predictor (kept when the run resumes).
@@ -193,11 +196,11 @@ if config["pretrained_model_name_or_path"] != model or config["num_draft_layers"
         f"Predictor {source} is for {config['pretrained_model_name_or_path']} with "
         f"num_draft_layers={config['num_draft_layers']}, not {model} with {num_layers}."
     )
-if config["choice"] not in ("diffusion", "jacobi"):
+if config["choice"] != "jacobi":
     raise SystemExit(
-        f"Predictor {source} was trained with CHOICE={config['choice']}, not for one-pass "
-        "drafting; train one with CHOICE=jacobi or diffusion "
-        "(bash_scripts/train_hidden_state_predictor.sh)."
+        f"Predictor {source} is a CHOICE={config['choice']} predictor; train one with "
+        "CHOICE=jacobi (bash_scripts/train_hidden_state_predictor.sh). Note that "
+        "CHOICE=jacobi gave CHOICE=diffusion predictors until December 28, 2026."
     )
 if config["block_size"] < int(block_size):
     raise SystemExit(
@@ -213,6 +216,7 @@ fi
 
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
+# The model is src/models/seed_jacobi_forcing.py.
 # Trainable: the drafter's LoRA parameters and, with TRAIN_PREDICTOR=1, the
 # predictor. The target model is frozen.
 composer -n "${NUM_VISIBLE_DEVICES}" scripts/train.py \
@@ -221,10 +225,11 @@ composer -n "${NUM_VISIBLE_DEVICES}" scripts/train.py \
   train_dataset.dataset_path="${DISTILL_DATA_ROOT}/train_preprocessed" \
   eval_dataset.dataset_path="${DISTILL_DATA_ROOT}/eval_preprocessed" \
   max_seq_length="${MAX_SEQ_LEN}" \
-  model=seed_jacobi_pred_hid \
+  model=seed_jacobi_forcing \
   model.predictor_checkpoint="${RUN_DIR}/predictor.pt" \
   model.train_predictor="${TRAIN_PREDICTOR_ARG}" \
   model.num_steps="${NUM_STEPS}" \
+  model.fully_noised_prob="${FULLY_NOISED_PROB}" \
   model.block_size="${BLOCK_SIZE}" \
   model.num_draft_layers="${N_DECODER_LAYERS}" \
   model.lora_rank="${LORA_RANK}" \

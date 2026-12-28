@@ -1,0 +1,23 @@
+# SEED-LoRA-Jacobi with self-refinement, trained by Jacobi forcing as in JetSpec++: one
+# pass over blocks with a random clean prefix and a noise suffix, forward KL loss
+# (src/models/seed_jacobi_forcing.py).
+# See bash_scripts/train_seed_tulu3_lora_jacobi_pred_hid_self_refine.sh.
+_target_: src.models.seed_jacobi_forcing.SEEDJacobiForcing
+pretrained_model_name_or_path: ${pretrained_model_name_or_path}  # target (verifier)
+max_seq_length: ${max_seq_length}
+block_size: 8  # positions per block (drafts block_size tokens); at most the predictor's
+num_draft_layers: 2  # must match the predictor's
+lora_rank: 32
+lora_alpha: 64.0
+lora_dropout: 0.0
+torch_dtype: bfloat16
+train_on_context: false
+loss_decay_gamma: null  # loss decay exp(-(k-1)/gamma) on draft token k; null = uniform, as in JetSpec++
+fully_noised_prob: 0.25  # probability that a training block has no clean token after its anchor
+# Predictor checkpoint (best-rank0.pt of train_hidden_state_predictor.sh with
+# CHOICE=jacobi, or a file from export_hidden_state_predictor).
+predictor_checkpoint: ???
+train_predictor: false  # true: train the predictor together with the LoRA weights
+# Drafter passes per block in evaluation and decoding (training makes one in any case):
+# 1 drafts a block once, 2 also revises that draft once, ...
+num_steps: 2

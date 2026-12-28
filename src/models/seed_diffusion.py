@@ -98,9 +98,12 @@ class SEEDDiffusion(SEED):
                 self.max_seq_length, self.block_size
             )
 
-    def _drafter_input_ids(self, input_ids: torch.LongTensor) -> torch.LongTensor:
+    def _drafter_input_ids(
+        self, input_ids: torch.LongTensor, start: int
+    ) -> torch.LongTensor:
         """Keep the first token of each block (the last verified token at
         inference time) and replace the others with [MASK]."""
+        input_ids = input_ids[:, start:]
         positions = torch.arange(input_ids.shape[1], device=input_ids.device)
         return input_ids.masked_fill(
             positions % self.block_size != 0, self.mask_token_id
@@ -124,6 +127,14 @@ class SEEDDiffusion(SEED):
             return None
         offsets = torch.arange(num_targets, device=device) % self.block_size
         return torch.exp(-offsets.float() / self.loss_decay_gamma)
+
+    def _start_block(
+        self, block: torch.LongTensor, verified_ids: torch.LongTensor
+    ) -> None:
+        """Write the drafter's input tokens for the next block into ``block``, which
+        holds the last one's: the last verified token, then the [MASK]s, which stay.
+        ``verified_ids``: all tokens so far, shape (1, length)."""
+        block[:, 0] = verified_ids[:, -1]
 
     def _draft_block(
         self, block: torch.LongTensor, past_key_values: DynamicCache
@@ -258,7 +269,7 @@ class SEEDDiffusion(SEED):
 
             # --- Draft: the whole block in one drafter pass. The full block is
             # always used (as in training), even when fewer tokens are needed.
-            block[:, 0] = samples[:, start_idx - 1]
+            self._start_block(block, samples[:, :start_idx])
             logits = self._draft_block(block, past_key_values, **draft_options)[
                 :, :draft_len
             ]
