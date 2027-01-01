@@ -25,16 +25,10 @@ after the true tokens up to that position (from the target forward pass that run
 anyway for the KV cache). JetSpec++ gives all positions the same weight, which is
 ``loss_decay_gamma=None`` here.
 
-As in `SEEDPredHid`, the drafter reads predicted hidden states instead of token
-embeddings. Position k's state comes from its own input token y_k, the anchor's state,
-and the learned vector p_k of its offset (`HiddenStatePredictor.block_states`):
-
-    z_0 = P(e(A), H[token before A], p_0),    z_k = P(e(y_k), z_0, p_k),    k > 0,
-    P(e, h, p) = W2 SiLU(W1 [RMSNorm(e) ‖ RMSNorm(h)] + p),
-
-so a block's input depends only on its current tokens, clean, noise, or drafted. This
-needs a predictor trained with CHOICE=jacobi of
-bash_scripts/train_hidden_state_predictor.sh.
+The predictor reads the anchor and the encoder state immediately before it,
+then conditions the suffix on the predicted anchor. The optional narrow
+Transformer also exchanges information causally within this block. Revisions
+reuse the anchor and recompute the whole suffix from the new token embeddings.
 
 Differences from JetSpec++ that remain: a position predicts the token after its input
 token, as in the rest of this repository, so a block of 16 positions drafts 16 tokens
@@ -48,6 +42,7 @@ import torch
 from torch import nn
 from transformers.cache_utils import DynamicCache
 
+from src.models.jacobi import jacobi_inputs
 from src.models.seed_jacobi_pred_hid import SEEDJacobiPredHid
 
 
@@ -67,6 +62,7 @@ class SEEDJacobiForcing(SEEDJacobiPredHid):
         if self.block_size < 2:
             raise ValueError("Jacobi forcing needs block_size >= 2.")
         self.fully_noised_prob = fully_noised_prob
+        self._revision_anchor = None
 
     def _check_predictor_mode(self, config: dict | None) -> None:
         if self.predictor.reads_tokens is None:
@@ -80,58 +76,19 @@ class SEEDJacobiForcing(SEEDJacobiPredHid):
 
     # ---- Drafter input tokens
 
-    def _generator(
-        self, input_ids: torch.LongTensor, start: int
-    ) -> torch.Generator | None:
-        """Source of the random blocks: the global one in training. In evaluation, one
-        seeded by the batch, so that all evaluations of a run use the same blocks and
-        do not change the random numbers that training draws."""
-        if self.training:
-            return None
-        generator = torch.Generator(device=input_ids.device)
-        return generator.manual_seed(int(input_ids.sum()) + start)
-
-    def _mixed_input_ids(
-        self,
-        input_ids: torch.LongTensor,
-        start: int,
-        clean_lengths: torch.LongTensor,
-        generator: torch.Generator | None,
-    ) -> torch.LongTensor:
-        """Tokens at positions ``start``, ``start + 1``, ..., in blocks from ``start``
-        on: true up to offset m of a block, noise after it.
-
-        Args:
-            clean_lengths: m of every block, shape (batch, num_blocks).
-        """
-        batch_size, seq_len = input_ids.shape
-        positions = torch.arange(start, seq_len, device=input_ids.device)
-        offsets = (positions - start) % self.block_size
-        anchors = positions - offsets
-        uniform = torch.rand(
-            batch_size, len(positions), device=input_ids.device, generator=generator
-        )
-        # `minimum`: the product can round up to anchors + 1, a token of the block.
-        sources = torch.minimum((uniform * (anchors + 1)).long(), anchors)
-        clean = (
-            offsets
-            <= clean_lengths.repeat_interleave(self.block_size, dim=1)[
-                :, : len(positions)
-            ]
-        )
-        return torch.where(clean, input_ids[:, start:], input_ids.gather(1, sources))
-
     def _drafter_input_ids(
         self, input_ids: torch.LongTensor, start: int
     ) -> torch.LongTensor:
-        """Input tokens of the first pass over every block: only the anchor is true."""
-        num_blocks = -(-(input_ids.shape[1] - start) // self.block_size)
-        return self._mixed_input_ids(
+        """The first pass has no clean inputs after the anchor."""
+        tokens, _ = jacobi_inputs(
             input_ids,
-            start,
-            input_ids.new_zeros(input_ids.shape[0], num_blocks),
-            self._generator(input_ids, start),
+            self.block_size,
+            self.fully_noised_prob,
+            training=self.training,
+            start=start,
+            first_pass=True,
         )
+        return tokens
 
     def _start_block(
         self, block: torch.LongTensor, verified_ids: torch.LongTensor
@@ -159,35 +116,35 @@ class SEEDJacobiForcing(SEEDJacobiPredHid):
         Returns:
             Shape (..., n, d).
         """
-        length = token_embeds.shape[-2]
-        if length > self.predictor.num_offsets:
-            raise ValueError(
-                f"The predictor was trained for blocks of {self.predictor.num_offsets} "
-                f"positions; it cannot fill one of {length}."
-            )
+        length, d = token_embeds.shape[-2:]
         dtype = self.predictor.w1.weight.dtype
-        states = self.predictor.block_states(token_embeds.to(dtype), context.to(dtype))
-        return states.to(token_embeds.dtype)
+        blocks = token_embeds.reshape(-1, length, d).to(dtype)
+        anchor = self.predictor.jacobi_anchor(
+            blocks[:, :1], context.reshape(-1, d).to(dtype)
+        )
+        # _block_step_logits and _draft_block start each round here.
+        self._revision_anchor = anchor
+        states = self.predictor.jacobi_states(anchor, blocks[:, 1:])
+        return states.view_as(token_embeds).to(token_embeds.dtype)
 
     def _revised_states(
         self, states: torch.Tensor, drafts: torch.LongTensor, block_size: int
     ) -> torch.Tensor:
-        """`_draft_states` of the blocks [anchor, their drafts], given the ``states`` of
-        the pass that made ``drafts``, whose anchor states z_0 are still valid. See
-        `SEEDDiffusionPredHid._revised_states` for the arguments."""
-        embeds = self.target.model.embed_tokens(drafts[:, :-1])
-        dtype = self.predictor.w1.weight.dtype
-        positions = torch.arange(states.shape[1], device=states.device)
-        offsets = positions % block_size
-        anchor_states = states[:, positions - offsets]
-        revised = self.predictor(
-            embeds.to(dtype), anchor_states[:, 1:].to(dtype), offsets=offsets[1:]
-        ).to(states.dtype)
-        return torch.where(
-            (offsets == 0)[:, None],
-            states,
-            torch.cat([states[:, :1], revised], dim=1),
+        """Use each block's first K-1 outputs as its K-1 new suffix inputs.
+
+        Padding is only on the right of the final partial block. Causal attention
+        inside the predictor must never see a token from a neighboring block.
+        """
+        batch, length = drafts.shape
+        if self._revision_anchor is None:
+            raise RuntimeError("Start a draft before revising it.")
+        padded = nn.functional.pad(drafts, (0, -length % block_size))
+        suffix = padded.reshape(-1, block_size)[:, :-1]
+        embeds = self.target.model.embed_tokens(suffix)
+        revised = self.predictor.jacobi_states(
+            self._revision_anchor, embeds.to(self.predictor.w1.weight.dtype)
         )
+        return revised.view(batch, -1, states.shape[-1])[:, :length].to(states.dtype)
 
     # ---- Loss
 
@@ -198,20 +155,12 @@ class SEEDJacobiForcing(SEEDJacobiPredHid):
         past_key_values: DynamicCache,
     ) -> list[torch.Tensor]:
         """One pass over blocks with random clean prefixes."""
-        generator = self._generator(input_ids, 0)
-        shape = (input_ids.shape[0], -(-input_ids.shape[1] // self.block_size))
-        device = input_ids.device
-        clean_lengths = torch.randint(
-            1, self.block_size, shape, device=device, generator=generator
-        )
-        fully_noised = (
-            torch.rand(shape, device=device, generator=generator)
-            < self.fully_noised_prob
-        )
-        drafter_ids = self._mixed_input_ids(
-            input_ids, 0, clean_lengths.masked_fill(fully_noised, 0), generator
+        drafter_ids, _ = jacobi_inputs(
+            input_ids, self.block_size, self.fully_noised_prob, training=self.training
         )
         states = self._block_inputs_embeds(drafter_ids, 0)
+        # Forcing has no revisions. Do not retain a graph across minibatches.
+        self._revision_anchor = None
         return [
             self._block_logits(input_ids, attention_mask, past_key_values, 0, states)
         ]

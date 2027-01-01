@@ -9,3 +9,14 @@ train_on_context: false
 # (SEEDDiffusionPredHid, SEEDJacobiPredHid): z_k = P(e_anchor, h, p_k) for all offsets k
 # at once. jacobi (SEEDJacobiForcing): z_k = P(e_k, z_0, p_k) for all k > 0 at once.
 choice: chain
+
+# Jacobi only. "hidden" trains on clean blocks, "kl" uses Jacobi forcing through
+# the frozen top layers. The training shell script selects the stage and width.
+objective: hidden
+transformer_width: 0  # 0 = legacy MLP
+transformer_heads: 4
+transformer_ffn_size: 1024
+fully_noised_prob: 0.25
+kl_chunk_size: 128  # number of full-vocabulary rows materialized together
+kl_hidden_weight: 0.0  # additional SmoothL1 on clean positions only
+init_checkpoint: null  # Jacobi weights only, including MLP -> Transformer

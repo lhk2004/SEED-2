@@ -41,14 +41,16 @@ def cache_length(past_key_values: DynamicCache) -> int:
     )
 
 
-def drafter_block_mask(seq_len: int, block_size: int) -> torch.BoolTensor:
+def drafter_block_mask(
+    seq_len: int, block_size: int, device: torch.device | None = None
+) -> torch.BoolTensor:
     """Training attention mask of shape (seq_len, 2 * seq_len).
 
     Queries are drafter positions. Keys are the target's states (first
     ``seq_len`` columns) followed by the drafter's own states (last ``seq_len``).
     """
-    q_idx = torch.arange(seq_len)[:, None]
-    kv_idx = torch.arange(seq_len * 2)[None, :]
+    q_idx = torch.arange(seq_len, device=device)[:, None]
+    kv_idx = torch.arange(seq_len * 2, device=device)[None, :]
     is_drafter_kv = kv_idx >= seq_len
     block_q = q_idx // block_size
     block_kv = torch.where(

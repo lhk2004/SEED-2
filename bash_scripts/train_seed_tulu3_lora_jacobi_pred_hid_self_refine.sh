@@ -18,12 +18,9 @@
 # In decoding, the first pass reads the anchor and noise tokens, and every later pass the
 # draft of the pass before. Attention within a block is causal in all passes.
 #
-# The drafter reads each input token y_k through the hidden-state predictor, never as a
-# raw embedding:
-#   z_0 = P(e(A), h, p_0),  z_k = P(e(y_k), z_0, p_k),  k = 1, ..., BLOCK_SIZE - 1, where
-#   P(e, h, p) = W2 SiLU(W1 [RMSNorm(e) || RMSNorm(h)] + p),
-# h is the target's layer-(L - N) state of the token before the anchor, and p_k a learned
-# vector per offset.
+# The predictor is reconstructed from the exported weights. A narrow Transformer
+# mixes the block causally when present. Legacy token-reading MLPs still work.
+# Revisions reuse the anchor and its projected context, with no cross-block mixing.
 #
 # NUM_STEPS=1 drafts once, 2 (default) also revises that draft once, ... It does not
 # affect training, only the evaluations during the run and the default of the MATH-500
@@ -42,7 +39,7 @@
 # PREDICTOR_CKPT is its run directory (then checkpoints/best-rank0.pt is used) or a
 # checkpoint file; it is copied into the run directory (predictor.pt) when a run starts.
 # TRAIN_PREDICTOR=1 (default) trains it together with the LoRA weights, 0 keeps it frozen.
-# Keep 1: in its own training the predictor never read noise tokens.
+# For two-stage training, use the final KL run directory as PREDICTOR_CKPT.
 #
 # Usage (any GPU count; BATCH_SIZE must be divisible by it):
 #   PREDICTOR_CKPT=<predictor run_dir> CUDA_VISIBLE_DEVICES=2 \
@@ -73,7 +70,7 @@ PREDICTOR_CKPT=${PREDICTOR_CKPT:-}  # required for a new run: a CHOICE=jacobi pr
 TRAIN_PREDICTOR=${TRAIN_PREDICTOR:-1}  # 1: train the predictor with the LoRA weights. 0: keep it frozen
 NUM_STEPS=${NUM_STEPS:-2}  # drafter passes per block in evaluation: 1 = no refinement, 2 = one revision, ...
 BLOCK_SIZE=${BLOCK_SIZE:-16}  # positions per block (drafts BLOCK_SIZE tokens); at most the predictor's
-N_DECODER_LAYERS=${N_DECODER_LAYERS:-2}  # must equal the predictor's
+N_DECODER_LAYERS=${N_DECODER_LAYERS:-5}  # must equal the predictor's
 LORA_RANK=${LORA_RANK:-512}
 LORA_ALPHA=${LORA_ALPHA:-1024}
 LORA_DROPOUT=${LORA_DROPOUT:-0.0}

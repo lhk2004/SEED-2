@@ -26,14 +26,17 @@ class Loss(Metric):
 
     full_state_update = False
 
-    def __init__(self, dist_sync_on_step: bool = False):
+    def __init__(self, dist_sync_on_step: bool = False, field: str = "loss"):
         super().__init__(dist_sync_on_step=dist_sync_on_step)
+        self.field = field
         self.add_state("sum_loss", default=torch.tensor(0.0), dist_reduce_fx="sum")
         self.add_state("total_batches", default=torch.tensor(0), dist_reduce_fx="sum")
 
     def update(self, output: LMOutput, target: Any = None) -> None:
-        self.sum_loss += output["loss"]
-        self.total_batches += 1
+        # A noisy Jacobi batch can have no clean supervised positions.
+        if self.field in output:
+            self.sum_loss += output[self.field]
+            self.total_batches += 1
 
     def compute(self) -> torch.Tensor:
         return self.sum_loss / self.total_batches
@@ -78,8 +81,9 @@ class RelativeError(Metric):
         self.add_state("total_batches", default=torch.tensor(0), dist_reduce_fx="sum")
 
     def update(self, output: Any, target: Any = None) -> None:
-        self.sum_error += output["relative_error"]
-        self.total_batches += 1
+        if "relative_error" in output:
+            self.sum_error += output["relative_error"]
+            self.total_batches += 1
 
     def compute(self) -> torch.Tensor:
         return self.sum_error / self.total_batches
@@ -92,8 +96,12 @@ def _metrics(model: torch.nn.Module, is_train: bool) -> dict[str, Metric]:
         # What verifying an earlier draft instead would give.
         for step in range(model.num_steps - 1):
             metrics[f"AcceptedTokensStep{step + 1}"] = AcceptedTokensPerPass(step)
-    if isinstance(model, HiddenStatePredictorTraining) and not is_train:
-        metrics["RelativeError"] = RelativeError()
+    if isinstance(model, HiddenStatePredictorTraining):
+        if not is_train:
+            metrics["RelativeError"] = RelativeError()
+        if model.objective == "kl":
+            metrics["ForwardKL"] = Loss(field="kl_loss")
+            metrics["CleanSmoothL1"] = Loss(field="hidden_loss")
     return metrics
 
 
@@ -144,7 +152,7 @@ class TrainingProgress(Callback):
 
         [epoch=1][batch=1000/27679]:
              Train metrics/train/Loss: 1.5990
-             Train tokens seen: 31.02M, elapsed: 2h 55m, remaining: 8d 21h 03m (ETA 2026-12-30 18:40)
+             Train tokens seen: 31.02M, elapsed: 2h 55m, remaining: 8d 21h 03m (...)
 
     It prints the line itself and logs nothing, so W&B and other loggers are
     unaffected.
@@ -184,7 +192,9 @@ class TrainingProgress(Callback):
             log_to_console(*args, **kwargs)
             is_train = kwargs.get("is_train", args[3] if len(args) > 3 else True)
             if is_train and dist.get_global_rank() == 0:
-                print(f"\t Train {self._progress(state)}", file=console.stream, flush=True)
+                print(
+                    f"\t Train {self._progress(state)}", file=console.stream, flush=True
+                )
 
         console.log_to_console = log_to_console_with_progress
 

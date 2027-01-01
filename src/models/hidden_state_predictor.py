@@ -30,16 +30,16 @@ drafter fills the block. ``choice`` names the drafter:
   z_0 = P(e(x_s), H[s - 1], p_0), z_k = P(e(y_k), z_0, p_k) for k > 0, where
   P(e, h, p) = W2 SiLU(W1 [RMSNorm(e) ‖ RMSNorm(h)] + p)
   (`HiddenStatePredictor.block_states`).
-  Unlike in a chain, z_k does not depend on the tokens between the anchor and its own,
-  so all z_k (k > 0) are computed at once; those tokens reach position k through the
-  drafter's attention. The predictor is trained on the true tokens y_k = x_{s+k} only:
-  a noise token has no true state to regress. The drafter's training adds the noise.
+  With transformer_width > 0, a causal Transformer adds a residual to W2 at
+  each position. Its attention reads the anchor and all preceding positions in
+  the same block. The suffix is still processed in parallel.
 
 Training (`HiddenStatePredictorTraining`) is online: each batch runs through the
-frozen encoder, and the predictor regresses the encoder's own outputs with a
-SmoothL1 loss. Nothing is collected beforehand.
+frozen encoder for clean SmoothL1 regression. Jacobi predictors can then learn
+from mixed clean/noisy inputs by distillation through the frozen top layers.
 """
 
+import math
 import os
 from dataclasses import dataclass
 
@@ -50,19 +50,31 @@ from transformers import AutoConfig, AutoModel
 from transformers.modeling_outputs import ModelOutput
 
 from src.models.common import loss_mask
+from src.models.jacobi import JacobiTransformer
+from src.models.jacobi_distillation import JacobiTeacher
 
 # How the drafter a predictor is trained for fills a block (see above).
 PREDICTOR_CHOICES = ("chain", "diffusion", "jacobi")
 
 
 @dataclass
+class JacobiAnchor:
+    """Block-invariant inputs to the parallel suffix, including during revisions."""
+
+    state: torch.Tensor
+    projected: torch.Tensor | None = None
+    qkv: torch.Tensor | None = None
+
+
+@dataclass
 class HiddenStatePredictorOutput(ModelOutput):
-    """``loss``: SmoothL1 between predicted and true encoder outputs, averaged
-    over all (pair, dimension) entries. ``relative_error`` (evaluation only):
-    mean over pairs of ||z - h_i|| / ||h_i||."""
+    """SmoothL1 or forward KL plus optional clean-state supervision.
+    Relative error is evaluated on clean inputs only."""
 
     loss: torch.FloatTensor | None = None
     relative_error: torch.FloatTensor | None = None
+    kl_loss: torch.FloatTensor | None = None
+    hidden_loss: torch.FloatTensor | None = None
 
 
 def rms_normalize(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -90,9 +102,8 @@ class HiddenStatePredictor(nn.Module):
     added to ``W1``'s output, and every call must give the ``offsets``.
 
     ``reads_tokens`` (``choice`` "jacobi") marks a predictor trained to read the input
-    token of every block position (`block_states`), not only the anchor. It changes no
-    computation here, but is kept in checkpoints, so that a drafter can refuse a
-    predictor trained for the other use: the weights have the same shapes.
+    token of every block position (`block_states`), not only the anchor. Only
+    this mode supports a narrow causal residual branch (transformer_width > 0).
     """
 
     def __init__(
@@ -101,6 +112,9 @@ class HiddenStatePredictor(nn.Module):
         constant_scales: bool = False,
         num_offsets: int = 0,
         reads_tokens: bool = False,
+        transformer_width: int = 0,
+        transformer_heads: int = 4,
+        transformer_ffn_size: int = 1024,
     ):
         super().__init__()
         self.hidden_size = hidden_size
@@ -112,6 +126,13 @@ class HiddenStatePredictor(nn.Module):
         self.offset_embeds = (
             nn.Parameter(torch.zeros(num_offsets, hidden_size)) if num_offsets else None
         )
+        self.transformer = None
+        if transformer_width:
+            if not reads_tokens or not num_offsets or constant_scales:
+                raise ValueError("The Transformer requires a Jacobi RMSNorm predictor.")
+            self.transformer = JacobiTransformer(
+                hidden_size, transformer_width, transformer_heads, transformer_ffn_size
+            )
 
     def _scale_inputs(
         self, token_embeds: torch.Tensor, context_hidden: torch.Tensor
@@ -151,8 +172,12 @@ class HiddenStatePredictor(nn.Module):
                 (..., 1, d) and offsets of shape (n,) give the states of n
                 offsets, shape (..., n, d), with one ``W1`` product.
         """
+        if self.transformer is not None:
+            raise ValueError("Use block_states for the causal Jacobi predictor.")
         token_embeds, context_hidden = self._scale_inputs(token_embeds, context_hidden)
-        inputs = torch.cat([token_embeds, context_hidden.expand_as(token_embeds)], dim=-1)
+        inputs = torch.cat(
+            [token_embeds, context_hidden.expand_as(token_embeds)], dim=-1
+        )
         return self.w2(nn.functional.silu(self._add_offsets(self.w1(inputs), offsets)))
 
     def block_states(
@@ -170,12 +195,46 @@ class HiddenStatePredictor(nn.Module):
         Returns:
             Shape (..., n, d).
         """
-        offsets = torch.arange(token_embeds.shape[-2], device=token_embeds.device)
-        anchor = self(
-            token_embeds[..., :1, :], context_hidden[..., None, :], offsets[:1]
+        anchor = self.jacobi_anchor(token_embeds[..., :1, :], context_hidden)
+        return self.jacobi_states(anchor, token_embeds[..., 1:, :])
+
+    def jacobi_anchor(self, token: torch.Tensor, context: torch.Tensor) -> JacobiAnchor:
+        """Predict z_0 from (..., 1, d) anchor embeddings and (..., d) context."""
+        if self.transformer is None:
+            zero = torch.zeros(1, dtype=torch.long, device=token.device)
+            return JacobiAnchor(self(token, context.unsqueeze(-2), zero))
+        e, h = self._scale_inputs(token, context.unsqueeze(-2))
+        x = nn.functional.silu(
+            self.w1(torch.cat([e, h], dim=-1)) + self.offset_embeds[:1]
         )
-        others = self(token_embeds[..., 1:, :], anchor, offsets[1:])
-        return torch.cat([anchor, others], dim=-2)
+        residual, qkv = self.transformer(rms_normalize(x))
+        z0 = self.w2(x) + residual
+        # W1 = [W_e | W_h]. All suffix positions and revisions share W_h N(z0).
+        projected = nn.functional.linear(
+            rms_normalize(z0), self.w1.weight[:, self.hidden_size :]
+        )
+        return JacobiAnchor(z0, projected, qkv)
+
+    def jacobi_states(self, anchor: JacobiAnchor, suffix: torch.Tensor) -> torch.Tensor:
+        """Read the current suffix in parallel, prepending the unchanged z_0."""
+        length = suffix.shape[-2] + 1
+        if length > self.num_offsets:
+            raise ValueError("Jacobi block exceeds predictor num_offsets.")
+        if length == 1:
+            return anchor.state
+        if self.transformer is None:
+            offsets = torch.arange(1, length, device=suffix.device)
+            others = self(suffix, anchor.state, offsets)
+        else:
+            tokens = nn.functional.linear(
+                rms_normalize(suffix), self.w1.weight[:, : self.hidden_size]
+            )
+            x = nn.functional.silu(
+                tokens + anchor.projected + self.offset_embeds[1:length]
+            )
+            residual, _ = self.transformer(rms_normalize(x), anchor.qkv)
+            others = self.w2(x) + residual
+        return torch.cat([anchor.state, others], dim=-2)
 
     def forward_pairs(
         self,
@@ -197,6 +256,8 @@ class HiddenStatePredictor(nn.Module):
             token_index, context_index: Shape (num_pairs,).
             offsets: Shape (num_pairs,), for predictors with ``num_offsets`` only.
         """
+        if self.transformer is not None:
+            raise ValueError("Flattening pairs loses the causal block context.")
         d = self.hidden_size
         weight = self.w1.weight
         token_embeds, context_hidden = self._scale_inputs(token_embeds, context_hidden)
@@ -221,11 +282,19 @@ def load_hidden_state_predictor(
     state = _predictor_state(
         torch.load(checkpoint_path, map_location=map_location, weights_only=False)
     )
+    branch = {}
+    if "transformer.project_in.weight" in state:
+        branch = dict(
+            transformer_width=state["transformer.project_in.weight"].shape[0],
+            transformer_heads=int(state["transformer.head_count"]),
+            transformer_ffn_size=state["transformer.down.weight"].shape[1],
+        )
     predictor = HiddenStatePredictor(
         state["w2.weight"].shape[0],
         constant_scales="input_scale" in state,
         num_offsets=len(state["offset_embeds"]) if "offset_embeds" in state else 0,
         reads_tokens="reads_tokens" in state,
+        **branch,
     )
     predictor.load_state_dict(state)
     return predictor
@@ -312,7 +381,10 @@ def block_pairs(
         if k + 1 >= loss_positions.shape[1]:
             break
         # i >= k + 1 keeps the block start i - k >= 1 (its context i - k - 1 >= 0).
-        valid = loss_positions[:, k + 1 :] & loss_positions[:, 1 : loss_positions.shape[1] - k]
+        valid = (
+            loss_positions[:, k + 1 :]
+            & loss_positions[:, 1 : loss_positions.shape[1] - k]
+        )
         row, i = valid.nonzero(as_tuple=True)
         rows.append(row)
         positions.append(i + k + 1)
@@ -344,9 +416,9 @@ def load_encoder(
 
 
 class HiddenStatePredictorTraining(nn.Module):
-    """Frozen target encoder + `HiddenStatePredictor`, trained with SmoothL1.
+    """Predictor-only training, using either hidden regression or Jacobi KL.
 
-    For each sequence, the encoder gives the ground-truth outputs H. Every
+    In the hidden stage, the encoder gives the ground-truth outputs H. Every
     position s of the response starts a block; the predictor computes the block's
     states z_0, ..., z_{block_size - 1} as its drafter will (see the module docstring),
     and each z_k regresses H[s + k], the state of the true token there:
@@ -354,15 +426,13 @@ class HiddenStatePredictorTraining(nn.Module):
     - ``choice="chain"``: z_0 = P(e_s, H[s - 1]), z_k = P(e_{s+k}, z_{k-1}); the loss
       backpropagates through the whole chain (`_chain_loss`).
     - ``choice="diffusion"``: z_k = P(e_s, H[s - 1], p_k) (`_block_loss`).
-    - ``choice="jacobi"``: z_0 = P(e_s, H[s - 1], p_0), z_k = P(e_{s+k}, z_0, p_k); the
-      loss of z_k also trains the z_0 it reads (`_token_loss`).
+    - ``choice="jacobi"``: the MLP reads x_s and x_{s+k} (`_token_loss`). The
+      optional causal branch also reads the intervening tokens (`_causal_block_loss`).
+      Both propagate gradients from the suffix through the anchor.
 
-    The losses are not comparable: z_k is predicted from the tokens x_s, ..., x_{s+k}
-    (chain), from x_s (diffusion), or from x_s and x_{s+k} (jacobi).
-
-    The encoder is kept out of the module tree: it is never trained, never
-    saved in checkpoints (which hold only the predictor), and is moved to the
-    inputs' device on first use.
+    The KL stage uses non-overlapping blocks and the same corruption as
+    SEEDJacobiForcing. Frozen modules stay out of the optimizer and checkpoints,
+    and move to the inputs' device on first use.
     """
 
     def __init__(
@@ -374,6 +444,14 @@ class HiddenStatePredictorTraining(nn.Module):
         torch_dtype: str | None = "bfloat16",
         train_on_context: bool = False,
         choice: str = "chain",
+        objective: str = "hidden",
+        transformer_width: int = 0,
+        transformer_heads: int = 4,
+        transformer_ffn_size: int = 1024,
+        fully_noised_prob: float = 0.25,
+        kl_chunk_size: int = 128,
+        kl_hidden_weight: float = 0.0,
+        init_checkpoint: str | None = None,
     ):
         """
         Args:
@@ -386,6 +464,14 @@ class HiddenStatePredictorTraining(nn.Module):
             torch_dtype: dtype of the encoder weights.
             train_on_context: Also train on prompt positions.
             choice: The drafter to train for: "chain", "diffusion", or "jacobi".
+            objective: "hidden" or "kl" (Jacobi only).
+            transformer_width: 0 keeps the MLP. Positive enables a Jacobi branch.
+            transformer_heads: Attention heads in the branch.
+            transformer_ffn_size: SwiGLU intermediate width.
+            fully_noised_prob: Probability of a noise-only suffix in KL training.
+            kl_chunk_size: Maximum number of logit rows per KL computation.
+            kl_hidden_weight: Additional SmoothL1 weight on clean positions.
+            init_checkpoint: Optional Jacobi warm start, including an old MLP.
         """
         super().__init__()
         if choice not in PREDICTOR_CHOICES:
@@ -394,20 +480,67 @@ class HiddenStatePredictorTraining(nn.Module):
             )
         if block_size < 1 or not smooth_l1_beta > 0:
             raise ValueError("block_size and smooth_l1_beta must be positive.")
+        if objective not in ("hidden", "kl"):
+            raise ValueError("objective must be hidden or kl.")
+        if objective == "kl" and (choice != "jacobi" or block_size < 2):
+            raise ValueError("KL distillation requires Jacobi and block_size >= 2.")
+        if kl_chunk_size < 1 or not 0 <= fully_noised_prob <= 1:
+            raise ValueError("Invalid KL chunk size or fully_noised_prob.")
+        if not math.isfinite(kl_hidden_weight) or kl_hidden_weight < 0:
+            raise ValueError("kl_hidden_weight must be finite and nonnegative.")
         self.num_draft_layers = num_draft_layers
         self.block_size = block_size
         self.smooth_l1_beta = smooth_l1_beta
         self.train_on_context = train_on_context
         self.choice = choice
-        # Not a submodule (see the class docstring).
-        self.__dict__["encoder"] = load_encoder(
-            pretrained_model_name_or_path, num_draft_layers, torch_dtype
-        )
+        self.objective = objective
+        self.fully_noised_prob = fully_noised_prob
+        self.kl_chunk_size = kl_chunk_size
+        self.kl_hidden_weight = kl_hidden_weight
+        # Neither frozen model is registered. Only the predictor is saved.
+        if objective == "kl":
+            self.__dict__["teacher"] = JacobiTeacher(
+                pretrained_model_name_or_path, num_draft_layers, torch_dtype
+            )
+            hidden_size = self.teacher.target.config.hidden_size
+        else:
+            self.__dict__["encoder"] = load_encoder(
+                pretrained_model_name_or_path, num_draft_layers, torch_dtype
+            )
+            hidden_size = self.encoder.embed_tokens.weight.shape[1]
         self.predictor = HiddenStatePredictor(
-            self.encoder.embed_tokens.weight.shape[1],
+            hidden_size,
             num_offsets=0 if choice == "chain" else block_size,
             reads_tokens=choice == "jacobi",
+            transformer_width=transformer_width,
+            transformer_heads=transformer_heads,
+            transformer_ffn_size=transformer_ffn_size,
         )
+        if init_checkpoint:
+            self._initialize_jacobi(init_checkpoint, pretrained_model_name_or_path)
+
+    def _initialize_jacobi(self, path: str, model_name: str) -> None:
+        cfg = hidden_state_predictor_config(path)
+        if (
+            self.choice != "jacobi"
+            or cfg is None
+            or cfg["choice"] != "jacobi"
+            or cfg["pretrained_model_name_or_path"] != model_name
+            or cfg["num_draft_layers"] != self.num_draft_layers
+            or cfg["block_size"] != self.block_size
+        ):
+            raise ValueError("Expected a matching Jacobi target, depth and block size.")
+        source = load_hidden_state_predictor(path)
+        branch = self.predictor.transformer
+        state = source.state_dict()
+        if source.transformer is None and branch is not None:
+            # Only the new, zero-output branch may be missing.
+            state.update(branch.state_dict(prefix="transformer."))
+        elif source.transformer is not None and (
+            branch is None or source.transformer.heads != branch.heads
+        ):
+            raise ValueError("Incompatible Jacobi Transformer or head count.")
+        self.predictor.load_state_dict(state, strict=True)
 
     def forward(
         self,
@@ -423,27 +556,63 @@ class HiddenStatePredictorTraining(nn.Module):
         context_mask = context_mask.long()
         # Drop trailing padding (inputs are right-padded to a fixed length).
         length = int(attention_mask.sum(dim=1).max())
+        # Clean regression needs a predecessor, the anchor and a next token.
+        if length < 2 or (self.objective == "hidden" and length < 3):
+            return self._empty_loss()
         input_ids = input_ids[:, :length]
         attention_mask = attention_mask[:, :length]
         context_mask = context_mask[:, :length]
+        loss_positions = loss_mask(
+            attention_mask,
+            context_mask,
+            include_context=self.training and self.train_on_context,
+        )[:, 1:].bool()
+        if self.objective == "kl":
+            if not loss_positions.any():
+                return self._empty_loss()
+            kl, prediction, truth = self.teacher(
+                self.predictor,
+                input_ids,
+                attention_mask,
+                loss_positions,
+                self.block_size,
+                self.fully_noised_prob,
+                self.kl_chunk_size,
+                self.training,
+            )
+            loss = kl
+            hidden_loss = relative_error = None
+            if prediction.numel():
+                if not self.kl_hidden_weight:
+                    prediction = prediction.detach()
+                clean = self._pair_loss(prediction, truth)
+                if self.kl_hidden_weight:
+                    loss = loss + self.kl_hidden_weight * clean.loss
+                hidden_loss = clean.loss.detach()
+                relative_error = clean.relative_error
+            return HiddenStatePredictorOutput(
+                loss=loss,
+                relative_error=relative_error,
+                kl_loss=kl.detach(),
+                hidden_loss=hidden_loss,
+            )
         if self.encoder.embed_tokens.weight.device != input_ids.device:
             self.encoder.to(input_ids.device)
 
         with torch.no_grad():
             hidden = self.encoder(
                 input_ids=input_ids,
-                attention_mask=attention_mask if bool((attention_mask == 0).any()) else None,
+                attention_mask=attention_mask
+                if bool((attention_mask == 0).any())
+                else None,
             ).last_hidden_state
             embeds = self.encoder.embed_tokens(input_ids)
 
-        loss_positions = loss_mask(
-            attention_mask,
-            context_mask,
-            include_context=self.training and self.train_on_context,
-        )[:, 1:].bool()
         if self.choice == "chain":
             return self._chain_loss(embeds, hidden, loss_positions)
         if self.choice == "jacobi":
+            if self.predictor.transformer is not None:
+                return self._causal_block_loss(embeds, hidden, loss_positions)
             return self._token_loss(embeds, hidden, loss_positions)
         return self._block_loss(embeds, hidden, loss_positions)
 
@@ -456,15 +625,36 @@ class HiddenStatePredictorTraining(nn.Module):
         relative_error = None
         if not self.training:
             relative_error = (
-                (prediction - truth).norm(dim=-1) / truth.norm(dim=-1)
+                (prediction - truth).norm(dim=-1) / truth.norm(dim=-1).clamp_min(1e-8)
             ).mean()
         return HiddenStatePredictorOutput(loss=loss, relative_error=relative_error)
 
     def _empty_loss(self) -> HiddenStatePredictorOutput:
         """Zero, for a batch with nothing to train on; keeps the graph for DDP."""
         zero = sum(p.sum() for p in self.predictor.parameters()) * 0.0
-        return HiddenStatePredictorOutput(
-            loss=zero, relative_error=None if self.training else zero.detach()
+        return HiddenStatePredictorOutput(loss=zero)
+
+    def _causal_block_loss(
+        self, embeds: torch.Tensor, hidden: torch.Tensor, loss_positions: torch.Tensor
+    ) -> HiddenStatePredictorOutput:
+        """Same valid pairs as _token_loss, retaining the block axis for SDPA."""
+        rows, starts = loss_positions[:, 1:].nonzero(as_tuple=True)
+        if not rows.numel():
+            return self._empty_loss()
+        starts = starts + 1
+        positions = starts[:, None] + torch.arange(
+            self.block_size, device=embeds.device
+        )
+        in_range = positions < loss_positions.shape[1]
+        positions = positions.clamp_max(loss_positions.shape[1] - 1)
+        valid = in_range & loss_positions[rows[:, None], positions]
+        z = self.predictor.block_states(
+            embeds[rows[:, None], positions].to(self.predictor.w1.weight.dtype),
+            hidden[rows, starts - 1].to(self.predictor.w1.weight.dtype),
+        )
+        block, offset = valid.nonzero(as_tuple=True)
+        return self._pair_loss(
+            z[block, offset], hidden[rows[block], starts[block] + offset]
         )
 
     def _token_loss(
@@ -548,9 +738,10 @@ class HiddenStatePredictorTraining(nn.Module):
             )
             count += prediction.shape[0]
             if not self.training:
-                error_sum = error_sum + (
-                    (prediction - truth).norm(dim=-1) / truth.norm(dim=-1)
-                ).sum()
+                error_sum = (
+                    error_sum
+                    + ((prediction - truth).norm(dim=-1) / truth.norm(dim=-1)).sum()
+                )
         if count == 0:
             return self._empty_loss()
         loss = loss_sum / (count * hidden.shape[-1])
